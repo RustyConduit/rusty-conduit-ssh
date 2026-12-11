@@ -14,7 +14,7 @@ This guide gets you up and running with `rusty-conduit-ssh`: one command that tu
 
 ### Option A: Download a prebuilt binary (recommended)
 
-Grab the archive for your OS and CPU architecture from the [GitHub Releases](https://github.com/jpbaking/rusty-conduit-ssh/releases) page:
+Grab the archive for your OS and CPU architecture from the [GitHub Releases](https://github.com/rusty-conduit/rusty-conduit-ssh/releases) page:
 
 - **Linux:** `rusty-conduit-ssh-<version>-linux-amd64.tar.gz` or `linux-arm64.tar.gz` (glibc 2.35 or newer, such as Debian 12 or Ubuntu 22.04 and later)
 - **macOS:** `rusty-conduit-ssh-<version>-macos-arm64.tar.gz` (Apple Silicon) or `macos-amd64.tar.gz` (Intel)
@@ -32,7 +32,7 @@ docker run --rm \
   -p 127.0.0.1:3128:3128 \
   -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
-  ghcr.io/jpbaking/rusty-conduit-ssh:2 \
+  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 \
   my-bastion -F /ssh/config
 ```
 
@@ -43,7 +43,7 @@ On Linux hosts, also pass `--user "$(id -u):$(id -g)"` so the container can read
 Requires a stable Rust toolchain (<https://rustup.rs>):
 
 ```sh
-git clone https://github.com/jpbaking/rusty-conduit-ssh.git
+git clone https://github.com/rusty-conduit/rusty-conduit-ssh.git
 cd rusty-conduit-ssh
 cargo install --path .
 ```

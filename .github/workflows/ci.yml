@@ -13,4 +13,4 @@ jobs:
   ci:
     # Shared with rusty-conduit, rusty-conduit-ssh, and rusty-conduit-switch: keep the same
     # rusty-conduit-engine commit pinned in all three, here and in release.yml.
-    uses: jpbaking/rusty-conduit-engine/.github/workflows/cli-ci.yml@c9d353d964ba2fca0ff8b756add866b810e18574
+    uses: rusty-conduit/rusty-conduit-engine/.github/workflows/cli-ci.yml@c9d353d964ba2fca0ff8b756add866b810e18574
