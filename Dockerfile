@@ -33,7 +33,7 @@ RUN apt-get update \
 
 LABEL org.opencontainers.image.title="rusty-conduit-ssh" \
       org.opencontainers.image.description="Single-binary HTTP/HTTPS and SOCKS4/4a/5 forward proxy that routes all upstream traffic and DNS through an auto-reconnecting SSH dynamic tunnel" \
-      org.opencontainers.image.source="https://github.com/rusty-conduit/rusty-conduit-ssh" \
+      org.opencontainers.image.source="https://github.com/RustyConduit/rusty-conduit-ssh" \
       org.opencontainers.image.licenses="BSD-3-Clause"
 
 ENV RUSTY_CONDUIT_SSH_BIND=0.0.0.0

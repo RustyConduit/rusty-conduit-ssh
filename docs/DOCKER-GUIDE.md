@@ -12,7 +12,7 @@ The examples were tested with Docker Engine 29.9 and Docker Compose 5.7 on Docke
 
 | | |
 | :--- | :--- |
-| **Image** | `ghcr.io/rusty-conduit/rusty-conduit-ssh` |
+| **Image** | `ghcr.io/rustyconduit/rusty-conduit-ssh` |
 | **Tags** | `X.Y.Z`, `X.Y`, `X`, and `latest` (the newest stable release). A pre-release gets only its full version tag. |
 | **Platforms** | `linux/amd64`, `linux/arm64` |
 | **Base** | Ubuntu 26.04 LTS with `ca-certificates` and `openssh-client` |
@@ -89,7 +89,7 @@ docker run -d --name rusty-conduit-ssh --restart unless-stopped \
   -p 127.0.0.1:3128:3128 \
   -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 \
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 \
   my-bastion -F /ssh/config
 ```
 
@@ -113,7 +113,7 @@ docker run -d --name rusty-conduit-ssh \
   -p 127.0.0.1:3128:3128 -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
   -v "$PWD/conf:/etc/rusty-conduit-ssh:ro" \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 --config /etc/rusty-conduit-ssh/config.toml
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 --config /etc/rusty-conduit-ssh/config.toml
 ```
 
 Check it before starting, with the same mounts and user as the proxy. `validate` reads the SSH files and runs `ssh -G`, but never connects:
@@ -122,7 +122,7 @@ Check it before starting, with the same mounts and user as the proxy. `validate`
 docker run --rm \
   -v "$PWD/ssh:/ssh:ro" \
   -v "$PWD/conf:/etc/rusty-conduit-ssh:ro" \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 validate --config /etc/rusty-conduit-ssh/config.toml
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 validate --config /etc/rusty-conduit-ssh/config.toml
 # config OK: /etc/rusty-conduit-ssh/config.toml target=my-bastion
 ```
 
@@ -157,7 +157,7 @@ docker run -d --name rusty-conduit-ssh \
   -p 127.0.0.1:3128:3128 -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
   -v rusty-conduit-ssh-logs:/var/log/rusty-conduit-ssh \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 my-bastion \
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 my-bastion \
   --http-access-log /var/log/rusty-conduit-ssh/access.log \
   --socks-log /var/log/rusty-conduit-ssh/socks.log \
   -F /ssh/config
@@ -179,7 +179,7 @@ docker run -d --name rusty-conduit-ssh \
   -p 127.0.0.1:3128:3128 -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
   -v "$PWD/ca:/etc/rusty-conduit-ssh/ca:ro" \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 my-bastion \
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 my-bastion \
   --mitm-ca-cert /etc/rusty-conduit-ssh/ca/ca.pem \
   --mitm-ca-key /etc/rusty-conduit-ssh/ca/ca.key \
   -F /ssh/config
@@ -227,7 +227,7 @@ docker compose down
 ```yaml
 services:
   rusty-conduit-ssh:
-    image: ghcr.io/rusty-conduit/rusty-conduit-ssh:2
+    image: ghcr.io/rustyconduit/rusty-conduit-ssh:2
     restart: unless-stopped
     user: "1000:1000"   # Linux: your $(id -u):$(id -g); remove on Docker Desktop
     command: ["my-bastion", "-F", "/ssh/config"]
@@ -274,7 +274,7 @@ block = ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 ```yaml
 services:
   rusty-conduit-ssh:
-    image: ghcr.io/rusty-conduit/rusty-conduit-ssh:2
+    image: ghcr.io/rustyconduit/rusty-conduit-ssh:2
     restart: unless-stopped
     command: ["--config", "/etc/rusty-conduit-ssh/config.toml"]
     ports:
@@ -295,7 +295,7 @@ Services on the same Compose network reach the proxy by its service name, so the
 ```yaml
 services:
   proxy:
-    image: ghcr.io/rusty-conduit/rusty-conduit-ssh:2
+    image: ghcr.io/rustyconduit/rusty-conduit-ssh:2
     restart: unless-stopped
     command: ["my-bastion", "-F", "/ssh/config"]
     volumes:

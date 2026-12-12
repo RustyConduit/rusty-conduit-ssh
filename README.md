@@ -2,7 +2,7 @@
 
 **A single-binary HTTP/HTTPS and SOCKS4/4a/5 forward proxy that sends all upstream traffic and DNS through an auto-reconnecting `ssh -NT4D` tunnel, with optional pure-Rust HTTPS MITM inspection.**
 
-[![Release](https://img.shields.io/github/v/release/rusty-conduit/rusty-conduit-ssh)](https://github.com/rusty-conduit/rusty-conduit-ssh/releases)
+[![Release](https://img.shields.io/github/v/release/rusty-conduit/rusty-conduit-ssh)](https://github.com/RustyConduit/rusty-conduit-ssh/releases)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
 > [!IMPORTANT]
@@ -31,7 +31,7 @@
 
 ### 1. Install
 
-Download a prebuilt binary from **[Releases](https://github.com/rusty-conduit/rusty-conduit-ssh/releases)**, run with Docker (includes `openssh-client` and `ca-certificates` on Ubuntu 26.04 LTS), or build from source with Rust (requires an OpenSSH `ssh` client at runtime):
+Download a prebuilt binary from **[Releases](https://github.com/RustyConduit/rusty-conduit-ssh/releases)**, run with Docker (includes `openssh-client` and `ca-certificates` on Ubuntu 26.04 LTS), or build from source with Rust (requires an OpenSSH `ssh` client at runtime):
 
 ```sh
 # Docker (multi-arch: linux/amd64, linux/arm64); see the Docker Guide for the ssh/ directory
@@ -39,7 +39,7 @@ docker run --rm \
   -p 127.0.0.1:3128:3128 \
   -p 127.0.0.1:1080:1080 \
   -v "$PWD/ssh:/ssh:ro" \
-  ghcr.io/rusty-conduit/rusty-conduit-ssh:2 my-bastion -F /ssh/config
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 my-bastion -F /ssh/config
 
 # Or build from source
 cargo install --path .
