@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-conduit-ssh"
-version = "2.5.1"
+version = "2.5.2"
 dependencies = [
  "bytes",
  "clap",
