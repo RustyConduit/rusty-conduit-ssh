@@ -227,7 +227,13 @@ rusty_conduit_engine::shared_cli_flags!(env_prefix = "RUSTY_CONDUIT_SSH_", rever
     version = app_version(),
     about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting ssh -D tunnel, with optional HTTPS MITM inspection",
     long_about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting ssh -D tunnel, with optional HTTPS MITM inspection.\n\n\
-                  Precedence: CLI flags > RUSTY_CONDUIT_SSH_* environment variables > --config TOML file > defaults."
+                  Precedence: CLI flags > RUSTY_CONDUIT_SSH_* environment variables > --config TOML file > defaults.",
+    after_help = concat!(
+        "Website: ",
+        env!("CARGO_PKG_HOMEPAGE"),
+        "\nSource:  ",
+        env!("CARGO_PKG_REPOSITORY")
+    )
 )]
 pub struct CliArgs {
     #[command(subcommand)]

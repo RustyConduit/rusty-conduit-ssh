@@ -93,6 +93,14 @@ fn binary_help_and_exit_codes() {
     };
     let (code, out, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
+    assert!(
+        out.contains(concat!("Website: ", env!("CARGO_PKG_HOMEPAGE"))),
+        "{out}"
+    );
+    assert!(
+        out.contains(concat!("Source:  ", env!("CARGO_PKG_REPOSITORY"))),
+        "{out}"
+    );
     assert!(out.contains("--tcp-keepalive <DURATION>"), "{out}");
     let (code, _, _) = run(&["--no-such-flag"]);
     assert_eq!(code, Some(2), "usage errors exit 2");

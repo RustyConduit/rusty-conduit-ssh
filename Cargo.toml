@@ -4,6 +4,8 @@ version = "2.5.1"
 edition = "2021"
 description = "Single-binary HTTP/HTTPS and SOCKS4/4a/5 forward proxy that routes all upstream traffic and DNS through an auto-reconnecting SSH dynamic tunnel"
 license = "BSD-3-Clause"
+homepage = "https://rustyconduit.lazyway.io/"
+repository = "https://github.com/RustyConduit/rusty-conduit-ssh"
 
 [lib]
 name = "rusty_conduit_ssh"
