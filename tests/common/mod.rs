@@ -475,9 +475,18 @@ pub async fn spawn_echo() -> Upstream {
 }
 
 /// A loopback port with nothing listening on it.
+/// Counts up through a range that no system assigns ports from by itself, so a test running at
+/// the same time can't be handed this port. Each test process starts somewhere else in it.
 pub async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = (std::process::id() % 1000) as u16 * 12;
+    loop {
+        let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
+        if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+            return port;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
