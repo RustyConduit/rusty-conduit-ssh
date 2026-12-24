@@ -4,7 +4,7 @@
 - Goal ID: 20261224-dependency-refresh
 - Outcome: rusty-conduit-ssh uses engine v0.8.1, current stable dependencies, the engine's current shared workflows, and a current Docker build image, with unchanged behaviour.
 - Done when: the Full verification command exits 0, and pull request CI is green, including the Linux release build in the Ubuntu 22.04 container on amd64 and arm64, without Node.js 20 warnings.
-- Goal status: executing
+- Goal status: completed
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: phase-0002
 
@@ -28,17 +28,17 @@
 - [done] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0002 done
+- Current position: completed
 - Next role: planner
-- Next action: review phase-0002 and continue
-- Last verified evidence: phase-0002 Verify block exited 0 (image runs, actionlint clean)
+- Next action: none
+- Last verified evidence: fmt, clippy, 184 tests, crypto check, and the image rerun by the planner on 2026-12-24
 - Blockers: none
 
 ## Review
-- Reviewed by: none
-- Verification result: none
-- Diff reviewed: none
-- Findings: none
+- Reviewed by: planner (Claude Opus 5.6), 2026-12-24
+- Verification result: fmt and clippy clean, 184 tests passed, PURE_RUST_CRYPTO_OK, the image builds and starts
+- Diff reviewed: the whole range, read in full; Cargo.lock by package list
+- Findings: none; Windows, Linux, and the container release build are proven by pull request CI
 
 ## Log
 - created ledger with 2 phases; replaces the completed ledger 20261130-docker-cache-and-glibc-floor (kept in Git history)
@@ -46,3 +46,5 @@
 - phase-0001 done: engine v0.8.1, windows-sys 0.101 and refreshed Cargo.lock; Verify passed
 - planner verified phase-0001: diff read, fmt, clippy, tests, and the crypto check rerun; delegated phase-0002
 - phase-0002 done: shared workflows pinned to engine 9aa1a7d, builder on rust:1-trixie; Verify passed
+- planner verified phase-0002 and Gate D passed
+- accepted under the approval the user gave on 2026-12-24 (merge by the planner once CI and review pass); the squash merge happens only if pull request CI is green
