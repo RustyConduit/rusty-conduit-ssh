@@ -1,6 +1,6 @@
 # phase-0002 — Pin the new shared workflows and update the Docker build image
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0001
 - Goal: CI and releases use the engine's workflows at commit 9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a, and the image builds on current Debian.
@@ -17,7 +17,7 @@ The Dockerfile's builder stage compiles for the ubuntu:26.04 runtime stage, so a
 - Out: Cargo.toml, Cargo.lock, src/, tests/, the runtime stage's packages, users, and labels
 
 ## Sub-tasks
-1. [todo] Replace the pinned commit in both workflow files with 9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a — done when: `grep -c 9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a .github/workflows/ci.yml .github/workflows/release.yml` prints 1 for each
+1. [ongoing] Replace the pinned commit in both workflow files with 9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a — done when: `grep -c 9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a .github/workflows/ci.yml .github/workflows/release.yml` prints 1 for each
 2. [todo] Change `rust:1-bookworm` to `rust:1-trixie` in the Dockerfile — done when: the image builds and `--version` runs in it
 3. [todo] Update DOX.md where it names the pinned commit, bookworm, or the ubuntu-22.04 runners — done when: `grep -nE 'c9d353d|bookworm|ubuntu-22' DOX.md` finds nothing
 

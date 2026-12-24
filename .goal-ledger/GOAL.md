@@ -25,12 +25,12 @@
 
 ## Phases
 - [done] phase-0001 — Move to engine v0.8.1 and current dependencies
-- [todo] phase-0002 — Pin the new shared workflows and update the Docker build image
+- [ongoing] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0002 delegated
+- Current position: phase-0002 executing
 - Next role: executor
-- Next action: execute phase-0002
+- Next action: finish phase-0002
 - Last verified evidence: phase-0001 Verify block exited 0 (184 tests passed, PURE_RUST_CRYPTO_OK, Windows target check)
 - Blockers: none
 
