@@ -24,13 +24,13 @@
 - Work upstream at start: none
 
 ## Phases
-- [todo] phase-0001 — Move to engine v0.8.1 and current dependencies
+- [ongoing] phase-0001 — Move to engine v0.8.1 and current dependencies
 - [todo] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0001 delegated
+- Current position: phase-0001 executing
 - Next role: executor
-- Next action: execute phase-0001
+- Next action: finish phase-0001
 - Last verified evidence: none
 - Blockers: none
 

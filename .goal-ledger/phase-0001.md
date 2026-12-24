@@ -1,6 +1,6 @@
 # phase-0001 — Move to engine v0.8.1 and current dependencies
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: none
 - Goal: Every dependency is at its newest stable version on engine v0.8.1.
@@ -17,7 +17,7 @@ The version of rusty-conduit-ssh itself does not change here.
 - Out: .github/, Dockerfile, docs/, README.md, the `version` field in Cargo.toml
 
 ## Sub-tasks
-1. [todo] Pin rusty-conduit-engine to v0.8.1 in every entry of Cargo.toml and in the DOX.md line that names the pin — done when: `git grep -n 'v0\.8\.0' -- Cargo.toml DOX.md` finds nothing
+1. [ongoing] Pin rusty-conduit-engine to v0.8.1 in every entry of Cargo.toml and in the DOX.md line that names the pin — done when: `git grep -n 'v0\.8\.0' -- Cargo.toml DOX.md` finds nothing
 2. [todo] Set windows-sys to 0.101 and fix src/parent_death.rs if its API changed, then run `cargo update` — done when: `cargo update --dry-run --verbose` lists only crates that another dependency holds back
 3. [todo] Where this repo's own code or tests call `rustls::crypto::ring::default_provider`, put `#[allow(deprecated)]` on the smallest item, with the comment "`ring` is kept on purpose (pure-Rust crypto, no aws-lc)" — done when: clippy passes with -D warnings
 
