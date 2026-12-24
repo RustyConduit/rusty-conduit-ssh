@@ -28,9 +28,9 @@
 - [todo] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0001 done
-- Next role: planner
-- Next action: review phase-0001 and continue
+- Current position: phase-0002 delegated
+- Next role: executor
+- Next action: execute phase-0002
 - Last verified evidence: phase-0001 Verify block exited 0 (184 tests passed, PURE_RUST_CRYPTO_OK, Windows target check)
 - Blockers: none
 
@@ -44,3 +44,4 @@
 - created ledger with 2 phases; replaces the completed ledger 20261130-docker-cache-and-glibc-floor (kept in Git history)
 - user approved Gates A to C on 2026-12-24: everything upgraded to current versions (LTS where one exists), goal branch, pull request, merge by the planner once CI and Gate D pass. No release tag
 - phase-0001 done: engine v0.8.1, windows-sys 0.101 and refreshed Cargo.lock; Verify passed
+- planner verified phase-0001: diff read, fmt, clippy, tests, and the crypto check rerun; delegated phase-0002
