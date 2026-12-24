@@ -6,7 +6,7 @@
 - Done when: the Full verification command exits 0, and pull request CI is green, including the Linux release build in the Ubuntu 22.04 container on amd64 and arm64, without Node.js 20 warnings.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: none
+- Last completed phase: phase-0001
 
 ## Execution
 - Execution mode: delegated
@@ -24,14 +24,14 @@
 - Work upstream at start: none
 
 ## Phases
-- [ongoing] phase-0001 — Move to engine v0.8.1 and current dependencies
+- [done] phase-0001 — Move to engine v0.8.1 and current dependencies
 - [todo] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0001 executing
-- Next role: executor
-- Next action: finish phase-0001
-- Last verified evidence: none
+- Current position: phase-0001 done
+- Next role: planner
+- Next action: review phase-0001 and continue
+- Last verified evidence: phase-0001 Verify block exited 0 (184 tests passed, PURE_RUST_CRYPTO_OK, Windows target check)
 - Blockers: none
 
 ## Review
@@ -43,3 +43,4 @@
 ## Log
 - created ledger with 2 phases; replaces the completed ledger 20261130-docker-cache-and-glibc-floor (kept in Git history)
 - user approved Gates A to C on 2026-12-24: everything upgraded to current versions (LTS where one exists), goal branch, pull request, merge by the planner once CI and Gate D pass. No release tag
+- phase-0001 done: engine v0.8.1, windows-sys 0.101 and refreshed Cargo.lock; Verify passed
