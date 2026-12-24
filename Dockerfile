@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-trixie AS builder
 WORKDIR /src
 
 # Cache dependency compilation separately from source changes. The cache mount keeps compiled

@@ -6,7 +6,7 @@
 - Done when: the Full verification command exits 0, and pull request CI is green, including the Linux release build in the Ubuntu 22.04 container on amd64 and arm64, without Node.js 20 warnings.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0001
+- Last completed phase: phase-0002
 
 ## Execution
 - Execution mode: delegated
@@ -25,13 +25,13 @@
 
 ## Phases
 - [done] phase-0001 — Move to engine v0.8.1 and current dependencies
-- [ongoing] phase-0002 — Pin the new shared workflows and update the Docker build image
+- [done] phase-0002 — Pin the new shared workflows and update the Docker build image
 
 ## Handoff
-- Current position: phase-0002 executing
-- Next role: executor
-- Next action: finish phase-0002
-- Last verified evidence: phase-0001 Verify block exited 0 (184 tests passed, PURE_RUST_CRYPTO_OK, Windows target check)
+- Current position: phase-0002 done
+- Next role: planner
+- Next action: review phase-0002 and continue
+- Last verified evidence: phase-0002 Verify block exited 0 (image runs, actionlint clean)
 - Blockers: none
 
 ## Review
@@ -45,3 +45,4 @@
 - user approved Gates A to C on 2026-12-24: everything upgraded to current versions (LTS where one exists), goal branch, pull request, merge by the planner once CI and Gate D pass. No release tag
 - phase-0001 done: engine v0.8.1, windows-sys 0.101 and refreshed Cargo.lock; Verify passed
 - planner verified phase-0001: diff read, fmt, clippy, tests, and the crypto check rerun; delegated phase-0002
+- phase-0002 done: shared workflows pinned to engine 9aa1a7d, builder on rust:1-trixie; Verify passed
