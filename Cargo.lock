@@ -1285,8 +1285,8 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-conduit-engine"
-version = "0.8.1"
-source = "git+https://github.com/RustyConduit/rusty-conduit-engine?tag=v0.8.1#9aa1a7d396cfbcc099c7ee041b433ae2ecdf973a"
+version = "0.8.2"
+source = "git+https://github.com/RustyConduit/rusty-conduit-engine?tag=v0.8.2#ffccdbd337b6aeb188523ededf42c605a6fee5ec"
 dependencies = [
  "arc-swap",
  "base64",
