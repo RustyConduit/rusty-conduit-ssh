@@ -28,6 +28,7 @@ use crate::logging::{LogFormat, LogLevel};
 use crate::mitm::{MitmOptions, UpstreamTlsVerification};
 use crate::net::KeepaliveSettings;
 use crate::server::ServerOptions;
+use rusty_conduit_engine::blocklist::{BlocklistError, MAX_LISTS};
 use rusty_conduit_engine::cli_support::file::{
     merge_logging, merge_mitm, FileValueError, LoggingCliValues, MitmCliValues,
 };
@@ -193,6 +194,8 @@ pub enum ConfigError {
     InvalidMitmInsecureHost { rule: String, message: String },
     #[error("invalid --mitm-bypass-host rule {rule:?}: {message}")]
     InvalidMitmBypassHost { rule: String, message: String },
+    #[error("--block-list: {0}")]
+    BlockLists(BlocklistError),
 }
 
 /// Subcommands. Without one, the proxy runs.
@@ -494,6 +497,8 @@ pub struct FileConfig {
     pub tcp_keepalive_retries: Option<u32>,
     pub allow: Option<Vec<String>>,
     pub block: Option<Vec<String>>,
+    /// Blocklist files for the forward proxy, used exactly as written.
+    pub block_lists: Option<Vec<PathBuf>>,
     /// Reject HTTP/HTTPS traffic over SOCKS4/4a/5 (works with or without MITM).
     pub socks_block_web: Option<bool>,
     /// HTML template file for proxy-generated HTTP error pages.
@@ -621,6 +626,9 @@ pub struct Config {
     pub allow: Vec<FilterRule>,
     /// Forward proxy destination blocklist (combine with `allow` to carve out exceptions).
     pub block: Vec<FilterRule>,
+    /// Blocklist files for the forward proxy. With at least one, `allow` holds exceptions to
+    /// the lists and is never an allowlist.
+    pub block_lists: Vec<PathBuf>,
     /// Remote bind address for `ssh -R` on the SSH target.
     pub reverse_bind: IpAddr,
     /// Remote HTTP/HTTPS reverse proxy port (`0` = disabled).
@@ -693,6 +701,7 @@ impl fmt::Debug for Config {
             .field("tcp_keepalive", &self.tcp_keepalive)
             .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
             .field("tcp_keepalive_retries", &self.tcp_keepalive_retries)
+            .field("block_lists", &self.block_lists)
             .field("reverse_bind", &self.reverse_bind)
             .field("reverse_http_port", &self.reverse_http_port)
             .field("reverse_socks_port", &self.reverse_socks_port)
@@ -760,6 +769,7 @@ impl Default for Config {
             tcp_keepalive_retries: KeepaliveSettings::DEFAULT.retries,
             allow: Vec::new(),
             block: Vec::new(),
+            block_lists: Vec::new(),
             reverse_bind: DEFAULT_REVERSE_BIND,
             reverse_http_port: 0,
             reverse_socks_port: 0,
@@ -889,6 +899,11 @@ impl Config {
         } else {
             a.connection.block
         };
+        let block_lists = if a.connection.block_list.is_empty() {
+            file.block_lists.unwrap_or_default()
+        } else {
+            a.connection.block_list
+        };
         let reverse_allow = if a.reverse_allow.is_empty() {
             file_reverse_allow
         } else {
@@ -938,6 +953,7 @@ impl Config {
                 .unwrap_or(d.tcp_keepalive_retries),
             allow,
             block,
+            block_lists,
             reverse_bind: a
                 .reverse_bind
                 .or(file.reverse.bind)
@@ -1038,6 +1054,11 @@ impl Config {
         }
         self.mitm_insecure_rules()?;
         self.mitm_bypass_rules()?;
+        if self.block_lists.len() > MAX_LISTS {
+            return Err(ConfigError::BlockLists(BlocklistError::TooMany(
+                self.block_lists.len(),
+            )));
+        }
         match self.ssh_target.as_deref() {
             None => return Err(ConfigError::MissingSshTarget),
             Some(target) if target.trim().is_empty() => return Err(ConfigError::EmptySshTarget),
@@ -1076,9 +1097,15 @@ impl Config {
         Ok(())
     }
 
-    /// The configured forward destination filter, or `None` when unfiltered.
+    /// The configured forward destination filter, or `None` when unfiltered. The blocklist
+    /// files are not part of it; with them, `allow` alone gives no filter.
     pub fn forward_filter(&self) -> Option<HostFilter> {
-        HostFilter::from_lists(self.allow.clone(), self.block.clone())
+        let (allow, block) = (self.allow.clone(), self.block.clone());
+        if self.block_lists.is_empty() {
+            HostFilter::from_lists(allow, block)
+        } else {
+            HostFilter::from_lists_with_blocklists(allow, block)
+        }
     }
 
     /// The configured reverse destination filter, or `None` when unfiltered.
@@ -1177,6 +1204,21 @@ impl Config {
                  or --mitm-ca-passphrase-file"
                     .to_string(),
             );
+        }
+        if !self.block_lists.is_empty() {
+            if !self.forward_enabled() {
+                out.push(
+                    "NOTICE: --block-list has no effect: it applies to the forward proxy, which \
+                     is disabled"
+                        .to_string(),
+                );
+            } else if !self.allow.is_empty() && self.block.is_empty() {
+                out.push(
+                    "NOTICE: with --block-list, --allow rules are exceptions to the blocklists, \
+                     not an allowlist: every other destination is allowed"
+                        .to_string(),
+                );
+            }
         }
         out.extend(self.file_notices.iter().cloned());
         out
@@ -1348,6 +1390,10 @@ impl Config {
             .forward_filter()
             .map(|f| format!(" filter={}({})", f.mode_str(), f.len()))
             .unwrap_or_default();
+        let blocklists = match self.block_lists.len() {
+            0 => String::new(),
+            n => format!(" blocklists={n}"),
+        };
         let reverse = if self.reverse_enabled() {
             let reverse_filter = self
                 .reverse_filter()
@@ -1371,7 +1417,7 @@ impl Config {
              config={} ssh_target={} ssh_bin={} ssh_socks_bind={} ssh_socks_port={} \
              ssh_ip_version={} ssh_server_alive_interval={} ssh_server_alive_count_max={} \
              no_reconnect={} reconnect_initial_delay={} reconnect_max_delay={} \
-             ssh_startup_timeout={} ssh_extra_args={}{filter}{reverse}",
+             ssh_startup_timeout={} ssh_extra_args={}{filter}{blocklists}{reverse}",
             self.bind,
             port(self.http_port),
             port(self.socks_port),
@@ -1431,6 +1477,7 @@ mod tests {
         "RUSTY_CONDUIT_SSH_TCP_KEEPALIVE_RETRIES",
         "RUSTY_CONDUIT_SSH_ALLOW",
         "RUSTY_CONDUIT_SSH_BLOCK",
+        "RUSTY_CONDUIT_SSH_BLOCK_LIST",
         "RUSTY_CONDUIT_SSH_REVERSE_BIND",
         "RUSTY_CONDUIT_SSH_REVERSE_HTTP_PORT",
         "RUSTY_CONDUIT_SSH_REVERSE_SOCKS_PORT",
@@ -2666,6 +2713,134 @@ block = ["127.0.0.0/8", "::1"]
             Some(HostFilter::BlockExcept { .. })
         ));
         let _ = fs::remove_file(&toml_path);
+    }
+
+    // ---- Blocklist files ----
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn block_lists_cli_env_toml_and_precedence() {
+        let _env = EnvGuard::new(&[]);
+        assert!(load(&[]).unwrap().block_lists.is_empty());
+
+        let file = temp_file("block_lists = [\"/file/a.txt\", \"rel/b.txt\"]\n");
+        let p = file.to_str().unwrap();
+        let cfg = load(&["--config", p]).unwrap();
+        assert_eq!(cfg.block_lists, paths(&["/file/a.txt", "rel/b.txt"]));
+        assert!(format!("{cfg:?}").contains("block_lists: [\"/file/a.txt\", \"rel/b.txt\"]"));
+
+        // CLI values replace the file's list.
+        let args = ["--config", p, "--block-list", "/cli/c.txt"];
+        assert_eq!(load(&args).unwrap().block_lists, paths(&["/cli/c.txt"]));
+        drop(_env);
+
+        // So do env values, and CLI values replace those.
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SSH_BLOCK_LIST", "/env/a.txt,/env/b.txt")]);
+        assert_eq!(
+            load(&["--config", p]).unwrap().block_lists,
+            paths(&["/env/a.txt", "/env/b.txt"])
+        );
+        assert_eq!(load(&args).unwrap().block_lists, paths(&["/cli/c.txt"]));
+        let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn fatal_too_many_block_lists() {
+        let _env = EnvGuard::new(&[]);
+        let list = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("/lists/{i}.txt")).collect();
+            load(&["--block-list", &names.join(",")])
+        };
+        assert_eq!(list(32).unwrap().block_lists.len(), 32);
+        let err = list(33).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BlockLists(BlocklistError::TooMany(33))),
+            "{err}"
+        );
+        let err = err.to_string();
+        assert!(err.starts_with("--block-list: "), "{err}");
+        assert!(err.contains("33") && err.contains("32"), "{err}");
+    }
+
+    #[test]
+    fn allow_with_block_lists_is_not_an_allowlist() {
+        let _env = EnvGuard::new(&[]);
+        let filter = |args: &[&str]| load(args).unwrap().forward_filter();
+        let allow = ["--allow", "ok.example.com"];
+        let list = ["--block-list", "/a.txt"];
+        let block = ["--block", "*.example.com"];
+        assert!(matches!(filter(&allow), Some(HostFilter::Allow(_))));
+        assert_eq!(filter(&[allow, list].concat()), None);
+        assert_eq!(filter(&list), None);
+        assert!(matches!(
+            filter(&[block, list].concat()),
+            Some(HostFilter::Block(_))
+        ));
+        assert!(matches!(
+            filter(&[allow, block, list].concat()),
+            Some(HostFilter::BlockExcept { .. })
+        ));
+    }
+
+    #[test]
+    fn block_list_notices() {
+        const EXCEPTIONS: &str = "NOTICE: with --block-list, --allow rules are exceptions to the \
+            blocklists, not an allowlist: every other destination is allowed";
+        const NO_EFFECT: &str = "NOTICE: --block-list has no effect: it applies to the forward \
+            proxy, which is disabled";
+        let _env = EnvGuard::new(&[]);
+        let notices = |args: &[&str]| load(args).unwrap().notices();
+        let allow = ["--allow", "ok.example.com"];
+        let list = ["--block-list", "/a.txt"];
+        let block = ["--block", "*.example.com"];
+        assert_eq!(notices(&[allow, list].concat()), [EXCEPTIONS]);
+        for args in [
+            &allow[..],
+            &list[..],
+            &[allow, block].concat(),
+            &[block, list].concat(),
+            &[allow, block, list].concat(),
+        ] {
+            assert!(notices(args).is_empty(), "{args:?}");
+        }
+
+        let reverse_only = [
+            "--http-port",
+            "0",
+            "--socks-port",
+            "0",
+            "--reverse-http-port",
+            "8888",
+        ];
+        assert!(notices(&reverse_only).is_empty());
+        assert_eq!(
+            notices(&[&reverse_only[..], &allow, &list].concat()),
+            [NO_EFFECT]
+        );
+    }
+
+    #[test]
+    fn block_lists_in_summary() {
+        let _env = EnvGuard::new(&[]);
+        let summary = |args: &[&str]| load(args).unwrap().summary();
+        assert!(!summary(&["--block", "a.test"]).contains("blocklists"));
+        let s = summary(&["--block-list", "/a.txt,/b.txt"]);
+        assert!(s.ends_with(" ssh_extra_args=0 blocklists=2"), "{s}");
+        let s = summary(&[
+            "--block",
+            "a.test",
+            "--block-list",
+            "/a.txt",
+            "--reverse-http-port",
+            "8888",
+        ]);
+        assert!(
+            s.contains(" filter=block(1) blocklists=1 reverse_bind="),
+            "{s}"
+        );
     }
 
     // ---- TCP keepalive ----

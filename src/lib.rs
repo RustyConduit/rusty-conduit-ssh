@@ -27,6 +27,10 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use rusty_conduit_engine::blocklist::{BlocklistError, BlocklistPolicy};
+use rusty_conduit_engine::cli_support::blocklists::{
+    check_files, BlocklistFiles, REFRESH_INTERVAL,
+};
 use tokio_util::sync::CancellationToken;
 
 use config::{CliInput, Command, Config};
@@ -63,12 +67,27 @@ pub fn access_log_config(cfg: &Config) -> AccessLogConfig {
     .with_routing_fields(false)
 }
 
+/// Read the `--block-list` files of the forward proxy, or `None` without any. A missing or bad
+/// file is only logged. Does not start the task that re-reads changed files
+/// ([`BlocklistFiles::spawn_refresh`]).
+pub fn load_block_lists(
+    cfg: &Config,
+    logger: &Logger,
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistError> {
+    if cfg.block_lists.is_empty() {
+        return Ok(None);
+    }
+    BlocklistFiles::load(&cfg.block_lists, logger).map(Some)
+}
+
 /// Forward routing: every request goes to [`TUNNEL_PROFILE`] (served by `dialer`), with the
-/// forward allow/block filter checked on the requested name or IP literal by the router (no
-/// local DNS), the configured keepalive, and the default connect timeout.
+/// forward allow/block filter and `block_lists` (`--allow` rules are their exceptions) checked
+/// on the requested name or IP literal by the router (no local DNS), the configured keepalive,
+/// and the default connect timeout.
 pub fn forward_routing(
     cfg: &Config,
     dialer: Arc<dyn UpstreamDialer>,
+    block_lists: Option<&BlocklistFiles>,
 ) -> Result<RoutingState, RoutingSetupError> {
     let profiles = BTreeMap::from([(
         TUNNEL_PROFILE.to_string(),
@@ -81,6 +100,9 @@ pub fn forward_routing(
         ..RoutingConfig::default()
     };
     input.filter = cfg.forward_filter();
+    input.blocklists = block_lists.map(|files| {
+        BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(cfg.allow.clone())
+    });
     input.mitm_enabled = cfg.mitm_enabled();
     input.listeners = Vec::new();
     input.keepalive = cfg.tcp_keepalive_settings();
@@ -189,6 +211,27 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
             return ExitCode::from(EXIT_FATAL);
         }
     };
+    // Only the forward proxy uses the lists. The refresh task ends once this `Arc`, held until
+    // this function returns, is gone.
+    let block_lists = if cfg.forward_enabled() {
+        match load_block_lists(&cfg, &logger) {
+            Ok(files) => files,
+            Err(e) => {
+                let e = config::ConfigError::BlockLists(e);
+                logger.fatal(format!("config invalid: {e}"));
+                if let Err(e) = access.shutdown().await {
+                    logger.error(format!("failed to flush access logs: {e}"));
+                }
+                logger.flush();
+                return ExitCode::from(EXIT_FATAL);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(files) = &block_lists {
+        files.spawn_refresh(REFRESH_INTERVAL, logger.clone());
+    }
     // The same checks as `preflight_before_ssh`, but the MITM state is kept: it is built once
     // here (before `ssh` starts, so a bad CA fails first) and shared by the reverse proxy and
     // the forward engines instead of loading the CA again for each.
@@ -242,6 +285,7 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
             dialer,
             error_page: &error_page,
             mitm: mitm.as_ref(),
+            block_lists: block_lists.as_deref(),
         },
         &tunnel_lost,
         &interrupted,
@@ -268,12 +312,13 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     code
 }
 
-/// What the forward engines are built from: the tunnel dialer, the loaded error page, and the
-/// MITM state built once at startup (shared with the reverse proxy).
+/// What the forward engines are built from: the tunnel dialer, the loaded error page, the MITM
+/// state built once at startup (shared with the reverse proxy), and the loaded blocklist files.
 struct ForwardInputs<'a> {
     dialer: Arc<dyn UpstreamDialer>,
     error_page: &'a ErrorPageTemplate,
     mitm: Option<&'a MitmState>,
+    block_lists: Option<&'a BlocklistFiles>,
 }
 
 /// Wait for the tunnel, then bind and run the server until it has drained. An `Err` is a
@@ -310,7 +355,7 @@ async fn serve(
         return Ok(());
     }
 
-    let routing = forward_routing(cfg, forward.dialer)
+    let routing = forward_routing(cfg, forward.dialer, forward.block_lists)
         .map_err(|e| format!("forward routing setup failed: {e}"))?
         .shared();
     let access = access.clone().with_direction(ProxyDirection::Forward);
@@ -358,12 +403,12 @@ async fn serve(
 /// [`forward_routing`]) and logging with `direction=forward`, enabling HTTPS interception
 /// when `mitm` is present and the SOCKS web guard when additionally
 /// `--socks-block-web` is set, and the `--error-page` template (or the built-in page) for
-/// proxy-generated HTTP errors.
+/// proxy-generated HTTP errors. The `--block-list` files are read once and not refreshed.
 ///
 /// # Panics
 ///
-/// If the `--error-page` file cannot be read; [`run`] reports that error via
-/// [`Config::error_page_template`] instead.
+/// If the `--error-page` file cannot be read or the `--block-list` files are rejected (see
+/// [`load_block_lists`]); [`run`] reports those errors instead.
 pub fn build_engines(
     cfg: &Config,
     mitm: Option<&MitmState>,
@@ -371,7 +416,8 @@ pub fn build_engines(
     logger: &Logger,
     dialer: Arc<dyn UpstreamDialer>,
 ) -> (HttpProxy, SocksProxy) {
-    let routing = forward_routing(cfg, dialer)
+    let block_lists = load_block_lists(cfg, logger).expect("valid --block-list files");
+    let routing = forward_routing(cfg, dialer, block_lists.as_deref())
         .expect("the fixed single-profile forward routing always compiles")
         .shared();
     let access = access.clone().with_direction(ProxyDirection::Forward);
@@ -422,8 +468,9 @@ pub fn preflight_before_ssh(cfg: &Config, tunnel: &SshTunnelConfig) -> Result<()
     ssh::check_ssh_setup(tunnel)
 }
 
-/// Every offline check startup would fail on, in startup order: the access logs, the
-/// `--error-page` template, then [`preflight_before_ssh`].
+/// Every offline check startup would fail on: the access logs, the `--error-page` template, then
+/// [`preflight_before_ssh`]. It also fails on a missing or bad `--block-list` file, which startup
+/// only logs.
 pub fn preflight_checks(cfg: &Config) -> Result<(), String> {
     let tunnel = SshTunnelConfig::from_config(cfg).map_err(|e| e.to_string())?;
     if let Some(path) = &cfg.http_access_log {
@@ -431,6 +478,10 @@ pub fn preflight_checks(cfg: &Config) -> Result<(), String> {
     }
     if let Some(path) = &cfg.socks_log {
         preflight::check_log_path("--socks-log", path)?;
+    }
+    let problems = check_files(&cfg.block_lists);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
     }
     cfg.error_page_template()?;
     preflight_before_ssh(cfg, &tunnel)

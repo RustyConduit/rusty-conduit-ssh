@@ -128,6 +128,23 @@ docker run --rm \
 
 To check only the settings, for example before the SSH files are in place, add `--settings-only`. See the [Advanced User Guide](USER-GUIDE-ADVANCED.md) for every key; `ssh.config` is the file form of `-F`.
 
+### Blocklists
+
+To block ads, trackers, and malware, put the [blocklist files](USER-GUIDE-ADVANCED.md#blocklist-files) in a directory and mount that **directory** read-only:
+
+```sh
+docker run -d --name rusty-conduit-ssh \
+  -p 127.0.0.1:3128:3128 -p 127.0.0.1:1080:1080 \
+  -v "$PWD/ssh:/ssh:ro" \
+  -v "$PWD/lists:/etc/rusty-conduit-ssh/lists:ro" \
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 \
+  my-bastion -F /ssh/config --block-list /etc/rusty-conduit-ssh/lists/pro.txt
+```
+
+- **Do not mount a single list file.** An update replaces the file by renaming a new one over it, and a single-file mount stays on the old file, so the container would never see the update.
+- **With a mounted configuration directory** (`conf` above), put the lists in `conf/lists` instead of adding a second mount, and set `block_lists = ["/etc/rusty-conduit-ssh/lists/pro.txt"]` in `config.toml`.
+- **Updates** need no restart: changed files are picked up within 60 seconds. The proxy never downloads lists itself; for a scheduled update, see the [blocklist guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md).
+
 ---
 
 ## 5. The reverse proxy in a container

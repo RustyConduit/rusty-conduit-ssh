@@ -56,8 +56,9 @@ At least one forward or reverse listener must be enabled. Setting both ports to 
 
 | CLI flag | Env (after prefix) | TOML key | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--allow <RULE>` | `ALLOW` | `allow` | none | Forward allowlist (IP, CIDR, FQDN, or `*.domain`); when combined with `--block`, serves as exceptions to the blocklist |
+| `--allow <RULE>` | `ALLOW` | `allow` | none | Forward allowlist (IP, CIDR, FQDN, or `*.domain`); when combined with `--block`, serves as exceptions to the blocklist. With `--block-list` it is **not** an allowlist: see [Blocklist files](#blocklist-files) |
 | `--block <RULE>` | `BLOCK` | `block` | none | Forward blocklist (IP, CIDR, FQDN, or `*.domain`); combine with `--allow` to block the blocklist except the allowlist entries |
+| `--block-list <PATH>` | `BLOCK_LIST` | `block_lists` | none | [Blocklist file](#blocklist-files) for the forward proxy only: domain list, hosts file, or AdGuard DNS filter; up to 32 files, re-read when they change |
 
 CLI flags may be repeated or comma-separated (e.g. `--reverse-block 127.0.0.0/8,::1,*.internal`). Wildcards use a leading `*.` prefix and match subdomains only (`*.example.com` matches `api.example.com`, not bare `example.com`). Blocked requests return HTTP `403 Forbidden`, SOCKS5 `0x02` (`not_allowed`), or SOCKS4 `0x5B`. On the **reverse** path, hostnames are resolved locally before connecting so IP/CIDR rules also catch hostnames that resolve to blocked IPs (e.g. `localhost` → `127.0.0.1`). On the **forward** path, DNS remains remote-only, so FQDN rules match domain requests and IP/CIDR rules match literal IP requests.
 
@@ -116,6 +117,26 @@ See [Reverse proxy](#7-reverse-proxy-ssh--r) for behavior and security guidance.
 
 Diagnostics go to `stderr`. At `DEBUG` and `VERBOSE`, access and SOCKS records are also written to `stdout`. Every HTTP and SOCKS record includes `direction=forward` (local → SSH target via `-D`) or `direction=reverse` (SSH target → local via `-R`).
 
+### Blocklist files
+
+`--block-list <PATH>` (repeatable or comma-separated), `RUSTY_CONDUIT_SSH_BLOCK_LIST` (comma-separated), or the TOML array `block_lists` blocks every host on downloaded lists of ad, tracker, or malware domains. As with the other options, CLI or environment values replace the file's `block_lists`. At most 32 files can be used, and relative paths start at the working directory.
+
+| Format | Example line | Blocks |
+| :--- | :--- | :--- |
+| Plain domain list | `ads.example.com` | The name and its subdomains |
+| AdGuard DNS filter | `\|\|ads.example.com^` | The name and its subdomains |
+| Hosts file | `0.0.0.0 ads.example.com` | Only the exact name |
+
+- **Requests:** a listed host gets HTTP `403 Forbidden` or a SOCKS rejection before any DNS lookup, and never reaches the tunnel.
+- **Updates:** `rusty-conduit-ssh` never downloads a list. It checks the files for changes every 60 seconds and applies them without a restart. Download to a temporary file in the same folder and rename it over the old one, so that a half-written list is never read.
+- **Missing or broken files** are logged and never stop the proxy. The list keeps its last good entries, or blocks nothing until the file can be read for the first time. `validate` does fail on such a file, unless `--settings-only`.
+- **Order:** your own `--allow` / `--block` filter is checked first, then the lists. A host blocked by either is refused.
+- **Forward proxy only:** the reverse proxy never uses these files; it has only `--reverse-allow` and `--reverse-block`.
+
+> **Warning: `--allow` changes meaning.** `--allow` without `--block` is an allowlist. Together with a blocklist file, its rules are only exceptions to the lists, and **every other destination is allowed**; a startup `NOTICE` says so. Only host-name rules work as exceptions to a list; IP and CIDR rules do not. To except a host and its subdomains, name both: `--allow "example.com,*.example.com"`.
+
+Lists match host names, so a client that resolves names itself and sends an IP address is not covered ([DNS behavior](#5-dns-behavior)). For choosing lists and updating them on a schedule, see the [blocklist guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md).
+
 ### Checking a configuration
 
 Use the `validate` subcommand to load, merge, and validate CLI flags, environment variables, and `--config` without connecting to the SSH server or binding any listener:
@@ -129,11 +150,11 @@ Other flags go before the subcommand; only `--config` may follow it.
 
 - On success, it prints `config OK: <path|none> target=<target>` (followed by any startup `NOTICE:` and MITM `WARN:` lines) to `stdout` and exits `0`.
 - On failure, it prints `config invalid: <error>` to `stderr` and exits `1`.
-- It also checks what startup checks before launching `ssh`: the MITM CA (files, passphrase, validity, and that the key matches the certificate), that each log file can be opened (without creating it), that the `--error-page` template can be read, that the `ssh` program exists, that the `-i` key and `-F` config can be read, and that `ssh -G` accepts the configuration for the target. `ssh -G` evaluates the SSH config and exits without connecting. It prints the open-file `NOTICE` startup would log, too.
+- It also checks what startup checks before launching `ssh`: the MITM CA (files, passphrase, validity, and that the key matches the certificate), that each log file can be opened (without creating it), that every `--block-list` file can be read and has usable entries, that the `--error-page` template can be read, that the `ssh` program exists, that the `-i` key and `-F` config can be read, and that `ssh -G` accepts the configuration for the target. `ssh -G` evaluates the SSH config and exits without connecting. It prints the open-file `NOTICE` startup would log, too.
 - `--settings-only` skips those checks, for checking a config away from the host it runs on, for example in CI: `rusty-conduit-ssh validate myhost --settings-only --config proxy.toml`.
 - If you have an SSH host alias literally named `validate`, pass it with `--target validate` so it is not parsed as the subcommand.
 
-Startup runs the same checks before it launches `ssh`. A missing key, an unreadable or broken SSH config, an unreadable `--error-page` file, or a bad CA stops the proxy at once with one `FATAL` line, instead of turning into failed logins and reconnects against the SSH server.
+Startup runs the same checks before it launches `ssh`, except that a missing or broken `--block-list` file is only logged. A missing key, an unreadable or broken SSH config, an unreadable `--error-page` file, or a bad CA stops the proxy at once with one `FATAL` line, instead of turning into failed logins and reconnects against the SSH server.
 
 **Exit codes:** `0` for a clean exit, `1` for a fatal startup or runtime error, and `2` for a command-line usage error.
 
@@ -149,6 +170,8 @@ http_port = 3128
 socks_port = 1080
 max_connections = 4096
 socks_block_web = false
+# Blocklist files for the forward proxy. With these, `allow` holds only exceptions:
+# block_lists = ["/etc/rusty-conduit-ssh/lists/pro.txt"]
 # Optional custom HTML template for proxy-generated error pages (default: built-in page):
 # error_page = "/etc/rusty-conduit-ssh/error.html"
 tcp_keepalive = "60s"          # "0" disables
@@ -474,7 +497,7 @@ rusty-conduit-ssh my-bastion --reverse-http-port 8888 --log-level DEBUG --log-fo
 
 ## 9. Custom proxy error pages
 
-When `rusty-conduit-ssh` itself answers an HTTP request with an error, such as a malformed request (`400`), a destination denied by `--allow` / `--block` / `--reverse-allow` / `--reverse-block` (`403`), an upstream it cannot reach or verify (`502`), or a timeout (`504`), it sends an HTML page. By default this is a small, unbranded built-in page. Replace it with your own template:
+When `rusty-conduit-ssh` itself answers an HTTP request with an error, such as a malformed request (`400`), a destination denied by `--allow` / `--block` / `--block-list` / `--reverse-allow` / `--reverse-block` (`403`), an upstream it cannot reach or verify (`502`), or a timeout (`504`), it sends an HTML page. By default this is a small, unbranded built-in page. Replace it with your own template:
 
 ```sh
 rusty-conduit-ssh my-bastion --error-page /etc/rusty-conduit-ssh/error.html

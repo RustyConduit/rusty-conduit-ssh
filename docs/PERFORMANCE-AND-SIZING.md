@@ -38,6 +38,10 @@ Two processes run: `rusty-conduit-ssh` itself and the OpenSSH `ssh` client it su
 - The Tokio async runtime spawns one worker thread per CPU core.
 - Throughput is typically network-bound for opaque tunnels and plain HTTP, and CPU-bound (double TLS) in MITM mode.
 
+### Blocklist memory
+
+Blocklist files (`--block-list`) are held in one compact table for the forward proxy. In the engine's benchmark, 10 HaGeZi lists plus the Steven Black and AdGuard lists came to 2,055,437 different names in 24.7 MB, at about 0.1 microseconds per lookup. A name that is on several lists is stored once.
+
 ### Memory on many-core Linux (`MALLOC_ARENA_MAX`)
 
 On Linux, the prebuilt binaries and the container image use glibc's `malloc`, which gives each worker thread its own memory arena. On a host with many CPUs, that multiplies idle memory, and it can multiply per-connection memory too. Measured with the container image (Linux arm64):

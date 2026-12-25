@@ -5,7 +5,9 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -14,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use rusty_conduit_ssh::config::Config;
 use rusty_conduit_ssh::filter::FilterRule;
-use rusty_conduit_ssh::run_until;
+use rusty_conduit_ssh::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel};
+use rusty_conduit_ssh::server::{EngineHandlers, ListenPlan, Server};
+use rusty_conduit_ssh::{forward_routing, load_block_lists, run_until};
 
 use common::*;
 
@@ -270,6 +274,153 @@ async fn forward_and_reverse_filters_are_independent() {
             .status(),
         200
     );
+
+    app.stop().await;
+}
+
+/// A temp folder with one blocklist file, removed at the end.
+struct ListFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl ListFile {
+    fn new(text: &str) -> Self {
+        let dir = temp_dir("blocklist");
+        let path = dir.join("list.txt");
+        std::fs::write(&path, text).unwrap();
+        Self { dir, path }
+    }
+
+    /// Replace the file the way a download script does.
+    fn replace(&self, text: &str) {
+        let new: &Path = &self.dir.join("download.tmp");
+        std::fs::write(new, text).unwrap();
+        std::fs::rename(new, &self.path).unwrap();
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn block_list_file_rejects_listed_names_without_dialing_tunnel() {
+    let origin = spawn_http_origin().await;
+    let port = closed_port().await;
+    let origin_port = origin.addr.port();
+    let list = ListFile::new("ads.invalid\n0.0.0.0 tracker.invalid\n");
+
+    let app = App::start(|cfg| {
+        cfg.http_port = port;
+        cfg.socks_port = port;
+        cfg.block_lists = vec![list.path.clone()];
+        cfg.allow = rules(&["ok.ads.invalid"]);
+    })
+    .await;
+    let proxy = SocketAddr::from((LOOPBACK, port));
+    wait_connectable(proxy).await;
+
+    // A listed name and its subdomain, over plain HTTP, CONNECT, and SOCKS5
+    for host in ["ads.invalid", "sub.ads.invalid"] {
+        let target = format!("{host}:{origin_port}");
+        assert_eq!(http_get(proxy, &target, "/").await.status(), 403, "{host}");
+        assert_eq!(http_connect(proxy, &target).await.1, 403, "{host}");
+        let (_, rep) = socks5(proxy, CONNECT, Socks5Addr::Domain(host), origin_port).await;
+        assert_eq!(rep, 0x02, "{host}");
+    }
+    assert!(app.socks.dials().is_empty(), "{:?}", app.socks.dials());
+
+    // `allow` is an exception to the list, and not an allowlist: `other.test` is in neither.
+    // Both reach the tunnel by name, so nothing was resolved here.
+    for host in ["ok.ads.invalid", "other.test"] {
+        let target = format!("{host}:{origin_port}");
+        assert_eq!(http_get(proxy, &target, "/").await.status(), 200, "{host}");
+    }
+    assert_eq!(
+        app.socks.dials(),
+        [
+            Dial::new(ATYP_DOMAIN, "ok.ads.invalid", origin_port),
+            Dial::new(ATYP_DOMAIN, "other.test", origin_port),
+        ]
+    );
+
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn replaced_block_list_file_applies_without_a_restart() {
+    let origin = spawn_http_origin().await;
+    let tunnel = MockSocks::start().await;
+    let list = ListFile::new("ads.invalid\n");
+    let cfg = Config {
+        block_lists: vec![list.path.clone()],
+        ..Config::default()
+    };
+
+    // The parts `run_until` connects, so that the test can call `refresh` itself.
+    let logger = quiet_logger();
+    let files = load_block_lists(&cfg, &logger).unwrap().unwrap();
+    let routing = forward_routing(&cfg, tunnel.dialer(), Some(&files))
+        .unwrap()
+        .shared();
+    let access = AccessLogger::start(
+        AccessLogConfig::new(LogLevel::Quiet, LogFormat::Text, None, None),
+        logger.clone(),
+    )
+    .await
+    .unwrap();
+    let handlers = Arc::new(EngineHandlers::from_routing(
+        routing,
+        access,
+        logger.clone(),
+    ));
+    let plan = ListenPlan::Multiplexed("127.0.0.1:0".parse().unwrap());
+    let server = Server::bind(plan, handlers, logger.clone()).await.unwrap();
+    let proxy = server.local_http_addr().unwrap();
+    let stop = server.shutdown_token();
+    let run = tokio::spawn(server.run());
+
+    let port = origin.addr.port();
+    let old = format!("ads.invalid:{port}");
+    let new = format!("sub.new-ads.invalid:{port}");
+    assert_eq!(http_get(proxy, &old, "/").await.status(), 403);
+    assert_eq!(http_get(proxy, &new, "/").await.status(), 200);
+    assert!(!files.refresh(&logger), "the file did not change");
+
+    list.replace("new-ads.invalid\nmore-ads.invalid\n");
+    assert!(files.refresh(&logger));
+    assert_eq!(http_get(proxy, &new, "/").await.status(), 403);
+    assert_eq!(http_get(proxy, &old, "/").await.status(), 200);
+    assert_eq!(tunnel.dials().len(), 2, "{:?}", tunnel.dials());
+
+    stop.cancel();
+    assert!(run.await.unwrap().drained);
+}
+
+#[tokio::test]
+async fn reverse_proxy_ignores_block_list_files() {
+    let port = closed_port().await;
+    let list = ListFile::new("ads.invalid\n");
+
+    let app = App::start(|cfg| {
+        cfg.http_port = port;
+        cfg.reverse_http_port = 8888;
+        cfg.reverse_socks_port = 8888;
+        cfg.block_lists = vec![list.path.clone()];
+    })
+    .await;
+    let forward = SocketAddr::from((LOOPBACK, port));
+    wait_connectable(forward).await;
+    let reverse = listener_for(&app.specs(), 8888);
+
+    assert_eq!(http_get(forward, "ads.invalid", "/").await.status(), 403);
+    // The name does not exist, so the reverse proxy fails to connect, but not by a filter.
+    assert_ne!(http_get(reverse, "ads.invalid", "/").await.status(), 403);
+    let (_, rep) = socks5(reverse, CONNECT, Socks5Addr::Domain("ads.invalid"), 80).await;
+    assert_ne!(rep, 0x02);
 
     app.stop().await;
 }

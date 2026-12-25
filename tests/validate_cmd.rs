@@ -142,3 +142,31 @@ fn validate_checks_the_mitm_ca_files_unless_settings_only() {
     let (code, _, err) = run(&[&ca[..], &["validate", "example.test", "--settings-only"]].concat());
     assert_eq!(code, Some(0), "{err}");
 }
+
+#[test]
+fn validate_checks_the_block_list_files_unless_settings_only() {
+    let empty = TempFile::new("empty-list", "# nothing here\n");
+    let missing = "/nonexistent/list.txt";
+    let lists = format!("{missing},{}", empty.path());
+    let args = ["--block-list", &lists, "validate", "example.test"];
+    let (code, _, err) = run(&args);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.starts_with(&format!(
+            "config invalid: blocklist list.txt: cannot read {missing}: "
+        )),
+        "{err}"
+    );
+    assert!(err.contains("; blocklist "), "{err}");
+    assert!(
+        err.contains(&format!("{} has no usable entries", empty.path())),
+        "{err}"
+    );
+    let (code, _, err) = run(&[&args[..], &["--settings-only"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+
+    let good = TempFile::new("good-list", "ads.invalid\n");
+    let (code, out, err) = run(&["--block-list", good.path(), "validate", "example.test"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("config OK:"), "{out}");
+}

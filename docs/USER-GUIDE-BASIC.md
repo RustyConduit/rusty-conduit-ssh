@@ -199,6 +199,32 @@ rusty-conduit-ssh my-bastion --allow example.com,*.example.org
 
 DNS stays on the SSH target, so FQDN rules match the names clients ask for, and IP or CIDR rules match only requests made to literal IP addresses.
 
+> **Warning:** `--allow` without `--block` is an allowlist. Together with a blocklist file (next section), its rules are only exceptions, and every other destination is allowed.
+
+### Block ads, trackers and malware with blocklists
+
+Download a list, then name the file with `--block-list`:
+
+```sh
+mkdir -p lists && curl -fsSL -o lists/pro.txt https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/pro-onlydomains.txt
+```
+
+```sh
+rusty-conduit-ssh my-bastion --block-list lists/pro.txt
+```
+
+Plain domain lists, hosts files, and AdGuard DNS filter lists all work. Blocked requests get `403` (HTTP) or a SOCKS rejection. The proxy never downloads a list itself, but it notices a changed file within 60 seconds, without a restart.
+
+If a list blocks something you need, add an exception by host name, such as `--allow "example.com,*.example.com"` (IP and CIDR rules are not exceptions to a list).
+
+What blocklists cannot do:
+
+- They cover only clients that use the forward proxy.
+- They miss clients that resolve names themselves and send an IP address. With SOCKS, use `socks5h://`.
+- They block whole hosts, so ads served from a site's own domain still appear.
+
+For more lists and scheduled updates, see the [blocklist guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md); for all the details, see [Blocklist files](USER-GUIDE-ADVANCED.md#blocklist-files).
+
 ### Listen on your LAN
 
 ```sh
