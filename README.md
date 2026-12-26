@@ -15,7 +15,7 @@
 
 ## Why rusty-conduit-ssh?
 
-- **Your real `ssh`, unchanged:** It runs the system OpenSSH client, so `~/.ssh/config`, `ssh-agent`, `ProxyJump`, FIDO2 keys, and interactive password or 2FA prompts all keep working.
+- **Your real `ssh`, unchanged:** It runs the system OpenSSH client, so `~/.ssh/config`, `ssh-agent`, `ProxyJump`, FIDO2 keys, and interactive password or 2FA prompts all keep working. For servers that only accept a password, `--ssh-password-file` logs in unattended; see [Password login without a terminal](docs/USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
 - **Blocklists:** Block ads, trackers, and malware on the forward proxy with lists you download (`--block-list <PATH>`): plain domain lists, hosts files, or AdGuard DNS filters. Changed files apply without a restart; see [the basic guide](docs/USER-GUIDE-BASIC.md#block-ads-trackers-and-malware-with-blocklists).
 - **Auto-reconnect:** A supervisor restarts `ssh` with exponential backoff whenever the tunnel drops, and keepalives detect dead links. A request that arrives while the tunnel is reconnecting waits for it, up to the 10-second connect timeout, instead of failing at once.
 - **No orphaned `ssh`:** If the proxy is killed (`kill -9`, a crash, the out-of-memory killer), `ssh` is stopped too, so it can't keep holding the `-R` ports. Linux uses a parent-death signal, Windows a Job Object, and macOS a small watchdog process; see the [Advanced User Guide](docs/USER-GUIDE-ADVANCED.md#4-reconnect-and-keepalive-tuning) for the macOS `pkill -9` caveat.
@@ -78,6 +78,13 @@ rusty-conduit-ssh user@host -p 2222 -i ~/.ssh/id_ed25519 -J jump.example.com
 
 # Anything else goes to ssh verbatim after --
 rusty-conduit-ssh my-bastion -- -v -C -o BatchMode=yes
+
+# Log in with a password and no terminal (prefer a key where you can)
+rusty-conduit-ssh user@host --ssh-password-file ~/.ssh/host.pass
+
+# The same through a jump host that also needs a password
+rusty-conduit-ssh user@host -J me@jump.example.com --ssh-password-file ~/.ssh/host.pass \
+  --ssh-jump-password-file me@jump.example.com="$HOME/.ssh/jump.pass"
 
 # Also let clients on the SSH target egress through this machine, on one remote port
 rusty-conduit-ssh my-bastion --reverse-http-port 8888 --reverse-socks-port 8888

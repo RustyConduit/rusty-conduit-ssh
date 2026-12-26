@@ -7,6 +7,7 @@
 //! profile [`TUNNEL_PROFILE`] that every forward connection routes to), and the reverse
 //! proxy ([`reverse`]: a second engine server with direct egress, exposed via `ssh -R`).
 
+pub mod askpass;
 pub mod config;
 pub mod net;
 mod parent_death;
@@ -237,9 +238,12 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     // the forward engines instead of loading the CA again for each.
     let mitm = match MitmState::from_options(&cfg.mitm_options())
         .map_err(|e| format!("MITM setup failed: {e}"))
-        .and_then(|mitm| ssh::check_ssh_setup(&tunnel_cfg).map(|()| mitm))
+        .and_then(|mitm| ssh::check_ssh_setup(&tunnel_cfg).map(|askpass| (mitm, askpass)))
     {
-        Ok(mitm) => mitm,
+        Ok((mitm, askpass)) => {
+            tunnel_cfg.askpass = askpass;
+            mitm
+        }
         Err(e) => {
             logger.fatal(e);
             if let Err(e) = access.shutdown().await {
@@ -291,6 +295,7 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
         &interrupted,
     )
     .await;
+    let login_failed = ssh.login_failed();
     ssh.shutdown().await;
     if let Some(reverse) = reverse {
         if reverse.shutdown().await.drained {
@@ -299,7 +304,12 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     }
 
     logger.info("shutting down");
-    let mut code = ExitCode::SUCCESS;
+    // The supervisor has logged why; a restart policy must see a failure.
+    let mut code = if login_failed {
+        ExitCode::from(EXIT_FATAL)
+    } else {
+        ExitCode::SUCCESS
+    };
     if let Err(message) = outcome {
         logger.fatal(message);
         code = ExitCode::from(EXIT_FATAL);
@@ -465,7 +475,7 @@ pub(crate) fn build_engines_with(
 /// the MITM CA and the `ssh` setup. Nothing connects to the SSH server.
 pub fn preflight_before_ssh(cfg: &Config, tunnel: &SshTunnelConfig) -> Result<(), String> {
     preflight::check_mitm(&cfg.mitm_options())?;
-    ssh::check_ssh_setup(tunnel)
+    ssh::check_ssh_setup(tunnel).map(|_| ())
 }
 
 /// Every offline check startup would fail on: the access logs, the `--error-page` template, then
@@ -542,6 +552,10 @@ pub fn cmd_validate(mut cli: CliInput, out: &mut dyn Write, err: &mut dyn Write)
 /// Full CLI entrypoint: parse args/env (help/version/usage errors exit inside `clap`),
 /// load and validate config, then run on a multi-threaded Tokio runtime.
 pub fn main_entry() -> ExitCode {
+    // First, because `ssh` passes its prompt where the arguments would be.
+    if let Some(code) = askpass::answer_if_askpass() {
+        return code;
+    }
     #[cfg(windows)]
     let job = parent_death::kill_children_on_exit();
     let cli = CliInput::parse();

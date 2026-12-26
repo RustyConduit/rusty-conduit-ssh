@@ -142,7 +142,7 @@ Host my-bastion
   rusty-conduit-ssh my-bastion -- -v -C -o BatchMode=yes
   ```
 
-- **Unattended runs** (systemd, containers) have nobody to answer a prompt. Use key-based authentication and add `-- -o BatchMode=yes` so `ssh` fails fast instead of waiting.
+- **Unattended runs** (systemd, containers) have nobody to answer a prompt. Use key-based authentication and add `-- -o BatchMode=yes` so `ssh` fails fast instead of waiting. If the server only accepts a password, use [`--ssh-password-file`](USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
 
 ---
 

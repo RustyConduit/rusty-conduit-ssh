@@ -4,6 +4,8 @@
 //! [`TunnelState`] over a `watch` channel, and restarts the process with exponential backoff.
 //! With `--no-reconnect` it instead cancels the application shutdown token when the tunnel
 //! drops. Stdin and stderr are inherited by default so interactive SSH auth keeps working.
+//! With an SSH password file nothing is interactive: [`crate::askpass`] answers `ssh`, whose
+//! stderr is read here to notice a login that cannot work, which stops the application as well.
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -12,18 +14,20 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, ConfigError, SshIpVersion};
+use crate::askpass::{self, Askpass, Login};
+use crate::config::{Config, ConfigError, JumpPasswordFile, SshIpVersion};
 use crate::logging::Logger;
 use crate::net::TunnelState;
 
@@ -40,6 +44,15 @@ const REVERSE_READY_GRACE: Duration = Duration::from_secs(1);
 /// Reconnect waits are spread by this fraction either way, so many instances do not retry in
 /// lockstep.
 const RECONNECT_JITTER: f64 = 0.2;
+/// How long to wait for the last stderr lines after `ssh` exited; a process it started may
+/// still hold the pipe open.
+const STDERR_DRAIN: Duration = Duration::from_secs(1);
+/// Why the tunnel stopped for good after a [`LoginWatch`] verdict. Retrying would only add failed
+/// logins on the server.
+const LOGIN_REFUSED: &str = "an SSH server refused the login after a password from a password \
+                             file was sent; not retrying, to avoid an account lockout or IP ban";
+const PROMPT_UNANSWERED: &str = "ssh asked for something the SSH password files cannot answer \
+                                 (see above); not retrying, to avoid an account lockout or IP ban";
 
 /// One `ssh -R` forward: `remote` is bound on the SSH target and connects back to `local`.
 /// `SocketAddr` formatting brackets IPv6 as OpenSSH requires.
@@ -56,6 +69,11 @@ pub struct SshTunnelConfig {
     pub ip_version: SshIpVersion,
     pub port: Option<u16>,
     pub identity: Option<PathBuf>,
+    pub password_file: Option<PathBuf>,
+    pub jump_password_files: Vec<JumpPasswordFile>,
+    /// The [`check_ssh_setup`] result, which makes `ssh` log in with the password files.
+    /// Without it, `ssh` asks for the passwords itself.
+    pub askpass: Option<Askpass>,
     pub config_file: Option<PathBuf>,
     pub jump: Option<String>,
     pub server_alive_interval: Duration,
@@ -82,6 +100,9 @@ impl fmt::Debug for SshTunnelConfig {
             .field("ip_version", &self.ip_version)
             .field("port", &self.port)
             .field("identity", &self.identity)
+            .field("password_file", &self.password_file)
+            .field("jump_password_files", &self.jump_password_files)
+            .field("askpass", &self.askpass)
             .field("config_file", &self.config_file)
             .field("jump", &self.jump)
             .field("server_alive_interval", &self.server_alive_interval)
@@ -118,6 +139,9 @@ impl SshTunnelConfig {
             ip_version: cfg.ssh_ip_version,
             port: cfg.ssh_port,
             identity: cfg.ssh_identity.clone(),
+            password_file: cfg.ssh_password_file.clone(),
+            jump_password_files: cfg.ssh_jump_password_files.clone(),
+            askpass: None,
             config_file: cfg.ssh_config.clone(),
             jump: cfg.ssh_jump.clone(),
             server_alive_interval: cfg.ssh_server_alive_interval,
@@ -172,6 +196,13 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
         "-o".to_owned(),
         format!("ServerAliveCountMax={}", cfg.server_alive_count_max),
     ]);
+    if cfg.password_file.is_some() {
+        // One try per login method and connection, and no `BatchMode yes` from the SSH config,
+        // which would turn password login off.
+        for option in ["NumberOfPasswordPrompts=1", "BatchMode=no"] {
+            args.extend(["-o".to_owned(), option.to_owned()]);
+        }
+    }
     for forward in &cfg.reverse_forwards {
         args.extend(["-R".to_owned(), forward.spec()]);
     }
@@ -193,13 +224,16 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
     args
 }
 
-/// How long `ssh -G` may take; a `Match exec` block in the SSH config can run commands.
+/// How long `ssh -G` or `ssh -V` may take; a `Match exec` block in the SSH config can run
+/// commands.
 const SSH_CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Offline checks of the `ssh` setup, run by `validate` and before the first `ssh` starts:
 /// the program exists, the `-i` and `-F` files can be read, and `ssh -G` accepts the
 /// configuration for the target. Nothing connects to the SSH server.
-pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<(), String> {
+///
+/// With password files, it also checks them and the OpenSSH version, and returns the value for [`SshTunnelConfig::askpass`].
+pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<Option<Askpass>, String> {
     let program = find_program(&cfg.ssh_bin)?;
     if let Some(identity) = &cfg.identity {
         std::fs::File::open(identity)
@@ -209,7 +243,177 @@ pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<(), String> {
         std::fs::File::open(config_file)
             .map_err(|e| format!("cannot read --ssh-config {}: {e}", config_file.display()))?;
     }
-    check_ssh_config(&program, cfg)
+    let jump_files = cfg.jump_password_files.iter().map(|j| &j.path);
+    for path in cfg.password_file.iter().chain(jump_files) {
+        askpass::check_password_file(path)?;
+    }
+    let target = check_ssh_config(&program, cfg)?;
+    if cfg.password_file.is_none() && cfg.jump_password_files.is_empty() {
+        return Ok(None);
+    }
+    check_askpass_support(&program)?;
+    Ok(Some(Askpass {
+        program: std::env::current_exe()
+            .map_err(|e| format!("cannot find this program for the SSH password login: {e}"))?,
+        logins: password_logins(&program, cfg, &target)?,
+    }))
+}
+
+/// Which prompts each password file answers, given the `ssh -G` output for the target.
+fn password_logins(
+    program: &Path,
+    cfg: &SshTunnelConfig,
+    target: &str,
+) -> Result<Vec<Login>, String> {
+    let jumps = resolved_option(target, "proxyjump");
+    if jumps.is_none() && resolved_option(target, "proxycommand").is_none() {
+        if !cfg.jump_password_files.is_empty() {
+            return Err(
+                "--ssh-jump-password-file is set, but the SSH target has no jump \
+                        host"
+                    .into(),
+            );
+        }
+        return Ok(cfg
+            .password_file
+            .iter()
+            .map(|password_file| Login {
+                name: None,
+                password_file: password_file.clone(),
+            })
+            .collect());
+    }
+
+    // (what the user called it, the name in its prompts, its password file)
+    let mut hosts = vec![(
+        "the SSH target".to_owned(),
+        prompt_name(target),
+        cfg.password_file.as_ref(),
+    )];
+    for JumpPasswordFile { host, path } in &cfg.jump_password_files {
+        let resolved = resolve_jump_host(program, cfg, host)?;
+        if resolved_option(&resolved, "batchmode") == Some("yes") {
+            return Err(format!(
+                "the SSH configuration sets `BatchMode yes` for jump host {host}, which turns \
+                 off its password login"
+            ));
+        }
+        hosts.push((
+            format!("jump host {host}"),
+            prompt_name(&resolved),
+            Some(path),
+        ));
+    }
+    // Jump hosts without a file count too: their prompts must not match another host's. One
+    // that is only written differently in the list above is not a second host.
+    for host in jumps
+        .unwrap_or_default()
+        .split(',')
+        .filter(|h| !h.is_empty())
+    {
+        let name = prompt_name(&resolve_jump_host(program, cfg, host)?);
+        if !hosts[1..].iter().any(|(_, known, _)| *known == name) {
+            hosts.push((format!("jump host {host}"), name, None));
+        }
+    }
+    for (i, (a, name, file)) in hosts.iter().enumerate() {
+        for (b, other, other_file) in &hosts[i + 1..] {
+            let (Some(name), Some(other)) = (name, other) else {
+                continue;
+            };
+            if file != other_file && name.eq_ignore_ascii_case(other) {
+                return Err(format!(
+                    "{a} and {b} are both {name} to ssh, so their password prompts cannot be \
+                     told apart; give one of them a HostKeyAlias in the SSH config"
+                ));
+            }
+        }
+    }
+    Ok(hosts
+        .into_iter()
+        .filter_map(|(_, name, file)| {
+            Some(Login {
+                name: Some(name?),
+                password_file: file?.clone(),
+            })
+        })
+        .collect())
+}
+
+/// The `ssh -G` output for a jump host written as for `ssh -J`.
+fn resolve_jump_host(program: &Path, cfg: &SshTunnelConfig, spec: &str) -> Result<String, String> {
+    let (user, host) = split_jump_host(spec);
+    let mut command = std::process::Command::new(program);
+    command.arg("-G");
+    if let Some(config_file) = &cfg.config_file {
+        command.arg("-F").arg(config_file);
+    }
+    if let Some(user) = user {
+        command.args(["-l", user]);
+    }
+    command.args(["--", host]);
+    resolved_ssh_config(command)
+}
+
+/// The user and host of `[ssh://][user@]host[:port]`, where an IPv6 host may be in brackets.
+fn split_jump_host(spec: &str) -> (Option<&str>, &str) {
+    let spec = spec.strip_prefix("ssh://").unwrap_or(spec);
+    let (user, host) = match spec.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, spec),
+    };
+    let host = match host.strip_prefix('[').and_then(|h| h.split_once(']')) {
+        Some((ip, _)) => ip,
+        None => match host.split_once(':') {
+            Some((name, port)) if !port.contains(':') => name,
+            _ => host,
+        },
+    };
+    (user, host)
+}
+
+/// `SSH_ASKPASS_REQUIRE`, which makes `ssh` use the helper even in a terminal, came with
+/// OpenSSH 8.4. A version that cannot be read is let through.
+fn check_askpass_support(program: &Path) -> Result<(), String> {
+    let mut command = std::process::Command::new(program);
+    command.arg("-V");
+    let (_, _, version) = run_ssh_check(command, "ssh -V")?;
+    match openssh_version(&version) {
+        Some(found) if found < (8, 4) => Err(format!(
+            "SSH password files need OpenSSH 8.4 or newer, but {} is {}.{}",
+            program.display(),
+            found.0,
+            found.1
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The version in `OpenSSH_9.6p1 ...` or `OpenSSH_for_Windows_9.5p1 ...`.
+fn openssh_version(text: &str) -> Option<(u32, u32)> {
+    let rest = text.trim_start().strip_prefix("OpenSSH_")?;
+    let rest = rest.strip_prefix("for_Windows_").unwrap_or(rest);
+    let (major, rest) = rest.split_once('.')?;
+    let minor = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The value of `key` in `ssh -G` output; `none` counts as unset.
+fn resolved_option<'a>(resolved: &'a str, key: &str) -> Option<&'a str> {
+    resolved
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(k, v)| *k == key && *v != "none")
+        .map(|(_, v)| v.trim())
+}
+
+/// The `user@host` that `ssh` puts in its password prompts for a host, from its `ssh -G`
+/// output; a `HostKeyAlias` replaces the host name there. `None` if the output has no host.
+fn prompt_name(resolved: &str) -> Option<String> {
+    let host = resolved_option(resolved, "hostkeyalias")
+        .or_else(|| resolved_option(resolved, "hostname"))?;
+    let user = resolved_option(resolved, "user")?;
+    Some(format!("{user}@{host}"))
 }
 
 /// Resolve the `ssh` program the supervisor will run: a path is checked as is, and a bare
@@ -259,42 +463,19 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Run `ssh -G` with the same arguments as the real launch. It evaluates the SSH config for
-/// the target and exits without connecting.
-fn check_ssh_config(program: &Path, cfg: &SshTunnelConfig) -> Result<(), String> {
+/// the target and exits without connecting. Returns the resolved options it prints.
+fn check_ssh_config(program: &Path, cfg: &SshTunnelConfig) -> Result<String, String> {
     let placeholder = SocketAddr::new(cfg.socks_bind, 1);
-    let mut child = std::process::Command::new(program)
-        .arg("-G")
-        .args(build_ssh_args(cfg, placeholder))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", program.display()))?;
-    let deadline = std::time::Instant::now() + SSH_CONFIG_CHECK_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "`ssh -G` did not finish within {}s while checking the SSH configuration",
-                    SSH_CONFIG_CHECK_TIMEOUT.as_secs()
-                ));
-            }
-            Err(e) => return Err(format!("`ssh -G` failed: {e}")),
-        }
-    };
+    let mut command = std::process::Command::new(program);
+    command.arg("-G").args(build_ssh_args(cfg, placeholder));
+    resolved_ssh_config(command)
+}
+
+/// Run an `ssh -G` command and return what it prints, or its error.
+fn resolved_ssh_config(command: std::process::Command) -> Result<String, String> {
+    let (status, stdout, stderr) = run_ssh_check(command, "ssh -G")?;
     if status.success() {
-        return Ok(());
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut stderr);
+        return Ok(stdout);
     }
     let detail = stderr
         .lines()
@@ -307,6 +488,61 @@ fn check_ssh_config(program: &Path, cfg: &SshTunnelConfig) -> Result<(), String>
     } else {
         format!("`ssh -G` rejected the SSH configuration: {detail}")
     })
+}
+
+/// Run an offline `ssh` command, called `name` in errors, within
+/// [`SSH_CONFIG_CHECK_TIMEOUT`]. Returns its status, stdout, and stderr.
+fn run_ssh_check(
+    mut command: std::process::Command,
+    name: &str,
+) -> Result<(ExitStatus, String, String), String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            let program = Path::new(command.get_program());
+            format!("failed to start {}: {e}", program.display())
+        })?;
+    // Read while it runs, so a long output cannot fill a pipe and block it.
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+    let deadline = std::time::Instant::now() + SSH_CONFIG_CHECK_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{name}` did not finish within {}s while checking the SSH configuration",
+                    SSH_CONFIG_CHECK_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => return Err(format!("`{name}` failed: {e}")),
+        }
+    };
+    let text = |output: mpsc::Receiver<Vec<u8>>| {
+        let bytes = output.recv_timeout(STDERR_DRAIN).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok((status, text(stdout), text(stderr)))
+}
+
+fn read_in_background(pipe: Option<impl io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
 }
 
 /// Round up, because `ssh` takes whole seconds and `0` would disable keepalives.
@@ -368,6 +604,14 @@ impl SshHandle {
             .unwrap_or(Err(SshError::StartupTimeout(timeout)))
     }
 
+    /// Whether the supervisor gave up because logging in with the password file cannot work.
+    pub fn login_failed(&self) -> bool {
+        matches!(
+            &*self.state.borrow(),
+            TunnelState::Disconnected(r) if r == LOGIN_REFUSED || r == PROMPT_UNANSWERED
+        )
+    }
+
     /// Stop the supervisor, terminate `ssh`, and wait for both to finish.
     ///
     /// This does not cancel the application token passed to [`SshSupervisor::spawn`].
@@ -385,7 +629,8 @@ impl SshSupervisor {
     /// Start supervising. Must be called within a Tokio runtime.
     ///
     /// Cancelling `shutdown` stops the tunnel. With `no_reconnect`, the supervisor cancels
-    /// `shutdown` itself when the tunnel drops, which is how the application learns to exit.
+    /// `shutdown` itself when the tunnel drops, which is how the application learns to exit. It
+    /// does the same when the password login cannot work (see [`SshHandle::login_failed`]).
     pub fn spawn(
         cfg: SshTunnelConfig,
         logger: Logger,
@@ -405,6 +650,7 @@ impl SshSupervisor {
 
 enum Attempt {
     Stopped,
+    LoginFailed(&'static str),
     Dropped { reason: String, was_ready: bool },
 }
 
@@ -420,6 +666,12 @@ async fn supervise(
         state.send_replace(TunnelState::Connecting);
         let (reason, was_ready) = match run_attempt(&cfg, &logger, &state, &stop).await {
             Attempt::Stopped => break,
+            Attempt::LoginFailed(reason) => {
+                logger.error(format!("SSH tunnel down: {reason}"));
+                state.send_replace(TunnelState::Disconnected(reason.into()));
+                app_shutdown.cancel();
+                return;
+            }
             Attempt::Dropped { reason, was_ready } => (reason, was_ready),
         };
         state.send_replace(TunnelState::Disconnected(reason.clone()));
@@ -478,6 +730,10 @@ async fn run_attempt(
         .stdout(Stdio::null())
         .stderr(stdio(cfg.inherit_stdio))
         .kill_on_drop(true);
+    if let Some(askpass) = &cfg.askpass {
+        askpass.apply(&mut command);
+        command.stderr(Stdio::piped());
+    }
     crate::parent_death::guard(&mut command);
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -489,6 +745,12 @@ async fn run_attempt(
         }
     };
 
+    // `Some` only with password files: stderr is not piped otherwise.
+    let login = child
+        .stderr
+        .take()
+        .map(|stderr| LoginWatch::start(stderr, cfg.inherit_stdio));
+
     let deadline = Instant::now() + cfg.startup_timeout;
     tokio::select! {
         biased;
@@ -496,7 +758,7 @@ async fn run_attempt(
             terminate(&mut child).await;
             return Attempt::Stopped;
         }
-        status = child.wait() => return dropped(exit_reason(status), false),
+        status = child.wait() => return failed_start(status, login).await,
         () = tokio::time::sleep_until(deadline) => {
             terminate(&mut child).await;
             return dropped(
@@ -524,7 +786,7 @@ async fn run_attempt(
             terminate(&mut child).await;
             return Attempt::Stopped;
         }
-        status = child.wait() => return dropped(exit_reason(status), false),
+        status = child.wait() => return failed_start(status, login).await,
         () = tokio::time::sleep(settle) => {}
     }
 
@@ -541,6 +803,73 @@ async fn run_attempt(
         status = child.wait() => {
             dropped(exit_reason(status), resets_backoff(cfg, ready_at.elapsed()))
         }
+    }
+}
+
+/// Follows the stderr of an `ssh` that logs in with password files, passing it on to ours.
+struct LoginWatch {
+    /// Why logging in again would fail too.
+    verdict: Arc<OnceLock<&'static str>>,
+    pump: JoinHandle<()>,
+}
+
+impl LoginWatch {
+    fn start(stderr: ChildStderr, forward: bool) -> Self {
+        let verdict = Arc::new(OnceLock::new());
+        let seen = Arc::clone(&verdict);
+        let pump = tokio::spawn(async move {
+            let mut stderr = BufReader::new(stderr);
+            let mut line = Vec::new();
+            let mut password_sent = false;
+            while matches!(stderr.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                match text.trim_end() {
+                    askpass::ANSWERED => password_sent = true,
+                    askpass::UNANSWERED => {
+                        let _ = seen.set(PROMPT_UNANSWERED);
+                    }
+                    message => {
+                        // Only after a password was sent: a login refused before that is
+                        // retried, as it is without a password file.
+                        if password_sent && is_login_refusal(message) {
+                            let _ = seen.set(LOGIN_REFUSED);
+                        }
+                        if forward {
+                            let mut out = tokio::io::stderr();
+                            let _ = out.write_all(&line).await;
+                            let _ = out.flush().await;
+                        }
+                    }
+                }
+                line.clear();
+            }
+        });
+        Self { verdict, pump }
+    }
+
+    /// The verdict once `ssh` has exited without a tunnel.
+    async fn verdict(self) -> Option<&'static str> {
+        let _ = tokio::time::timeout(STDERR_DRAIN, self.pump).await;
+        self.verdict.get().copied()
+    }
+}
+
+/// The final messages of an `ssh` whose login failed: "user@host: Permission denied
+/// (publickey,password)." or the server's "Too many authentication failures".
+fn is_login_refusal(line: &str) -> bool {
+    line.contains("Permission denied (") || line.contains("Too many authentication failures")
+}
+
+/// The result of an attempt whose `ssh` exited before the tunnel was ready.
+async fn failed_start(status: io::Result<ExitStatus>, login: Option<LoginWatch>) -> Attempt {
+    if let Some(login) = login {
+        if let Some(reason) = login.verdict().await {
+            return Attempt::LoginFailed(reason);
+        }
+    }
+    Attempt::Dropped {
+        reason: exit_reason(status),
+        was_ready: false,
     }
 }
 
@@ -724,6 +1053,58 @@ mod tests {
                 "user@host",
             ]
         );
+    }
+
+    #[test]
+    fn argv_with_a_password_file_allows_one_try_and_overrides_batch_mode() {
+        let mut cfg = base_config();
+        cfg.password_file = Some("/k/pw".into());
+        cfg.extra_args = vec!["-oBatchMode=yes".into()];
+        let args = build_ssh_args(&cfg, addr(1081));
+        let at = |arg: &str| args.iter().position(|a| a == arg).unwrap();
+        assert!(at("NumberOfPasswordPrompts=1") < at("-oBatchMode=yes"));
+        assert!(at("BatchMode=no") < at("-oBatchMode=yes"));
+        assert!(!args.iter().any(|a| a.contains("/k/pw")), "{args:?}");
+    }
+
+    #[test]
+    fn openssh_versions_are_parsed() {
+        for (text, version) in [
+            ("OpenSSH_10.5p1, LibreSSL 3.3.6\n", Some((10, 5))),
+            (
+                "OpenSSH_8.4p1 Debian-5+deb11u3, OpenSSL 1.1.1w",
+                Some((8, 4)),
+            ),
+            ("OpenSSH_for_Windows_8.1p1, LibreSSL 3.0.2", Some((8, 1))),
+            ("Dropbear v2024.86", None),
+            ("", None),
+        ] {
+            assert_eq!(openssh_version(text), version, "{text}");
+        }
+    }
+
+    #[test]
+    fn prompt_name_comes_from_ssh_g() {
+        let resolved = "user alice\nhostname target.test\nproxyjump none\n";
+        let name = |text: &str| prompt_name(text).unwrap();
+        assert_eq!(name(resolved), "alice@target.test");
+        assert_eq!(name(&format!("{resolved}hostkeyalias a\n")), "alice@a");
+        assert_eq!(resolved_option(resolved, "proxyjump"), None);
+        assert_eq!(prompt_name(""), None);
+    }
+
+    #[test]
+    fn jump_hosts_are_split_like_ssh_j() {
+        for (spec, user, host) in [
+            ("jump", None, "jump"),
+            ("bob@jump:2222", Some("bob"), "jump"),
+            ("ssh://bob@jump:2222", Some("bob"), "jump"),
+            ("bob@corp@jump", Some("bob@corp"), "jump"),
+            ("bob@[2001:db8::1]:22", Some("bob"), "2001:db8::1"),
+            ("2001:db8::1", None, "2001:db8::1"),
+        ] {
+            assert_eq!(split_jump_host(spec), (user, host), "{spec}");
+        }
     }
 
     #[test]

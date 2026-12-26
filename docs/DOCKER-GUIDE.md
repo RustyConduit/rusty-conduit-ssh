@@ -55,6 +55,10 @@ Add `ssh/id_ed25519.pub` to `~/.ssh/authorized_keys` for that user on the SSH se
 - **`BatchMode yes`** makes `ssh` fail fast instead of waiting for a prompt, and **`UpdateHostKeys no`** stops it trying to add more host keys to the read-only `known_hosts`.
 - **`StrictHostKeyChecking=accept-new`** connects without a `known_hosts` entry, but a read-only mount cannot save the key, so every restart trusts whatever key the server presents. Prefer the scanned and checked `known_hosts`.
 
+### Password instead of a key
+
+If the server only accepts a password, put it in `ssh/password`, leave out `IdentityFile`, and add `--ssh-password-file /ssh/password` to the command. The server must still be in `known_hosts`. A refused password stops the container, and `restart: unless-stopped` would start it again and repeat the failed login, so use `on-failure:3` instead. Jump hosts take a password file each, with `--ssh-jump-password-file`. For Compose, see [section 9.3](#93-password-login). More in [Password login without a terminal](USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
+
 ### File ownership
 
 `ssh` refuses a key or `config` it cannot read, and the image does not fix ownership or modes at startup: that would need root, and the image never runs as root. Bind mounts keep the host's owner, so match the container's UID to the files:
@@ -305,7 +309,39 @@ services:
     security_opt: ["no-new-privileges:true"]
 ```
 
-### 9.3 A proxy for other containers
+### 9.3 Password login
+
+For a server that only accepts a password. The passwords are Compose secrets, and `ssh/` holds only `config` (without `IdentityFile`) and `known_hosts`:
+
+```yaml
+services:
+  rusty-conduit-ssh:
+    image: ghcr.io/rustyconduit/rusty-conduit-ssh:2
+    restart: on-failure:3   # a refused password must not be retried forever
+    user: "1000:1000"   # Linux: your $(id -u):$(id -g); remove on Docker Desktop
+    command: ["my-bastion", "-F", "/ssh/config"]
+    environment:
+      RUSTY_CONDUIT_SSH_SSH_PASSWORD_FILE: /run/secrets/ssh_password
+      # With a password on the jump host as well (add its secret below):
+      # RUSTY_CONDUIT_SSH_SSH_JUMP_PASSWORD_FILE: me@jump.example.com=/run/secrets/jump_password
+    ports:
+      - "127.0.0.1:3128:3128"
+      - "127.0.0.1:1080:1080"
+    volumes:
+      - ./ssh:/ssh:ro
+    secrets: [ssh_password]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+secrets:
+  ssh_password:
+    file: ./secrets/ssh_password
+```
+
+Compose mounts the file with its owner and mode from the host, so the container's user must be able to read it ([section 2](#file-ownership)).
+
+### 9.4 A proxy for other containers
 
 Services on the same Compose network reach the proxy by its service name, so their traffic leaves through the SSH target. This proxy publishes no ports, so nothing outside the network can use it:
 

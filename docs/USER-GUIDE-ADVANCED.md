@@ -74,6 +74,8 @@ See [Reverse proxy](#7-reverse-proxy-ssh--r) for behavior and security guidance.
 | `--ssh-ip-version <VERSION>` | `SSH_IP_VERSION` | `ssh.ip_version` | `4` | `4`, `6`, or `auto` |
 | `-p`, `--ssh-port <PORT>` | `SSH_PORT` | `ssh.port` | from ssh | Remote SSH port (`ssh -p`) |
 | `-i`, `--ssh-identity <PATH>` | `SSH_IDENTITY` | `ssh.identity` | from ssh | Identity file (`ssh -i`) |
+| `--ssh-password-file <PATH>` | `SSH_PASSWORD_FILE` | `ssh.password_file` | none | File holding the [SSH login password](#password-login-without-a-terminal), trailing newline trimmed. Needs OpenSSH 8.4 or newer |
+| `--ssh-jump-password-file <HOST=PATH>` | `SSH_JUMP_PASSWORD_FILE` | `ssh.jump_password_files` | none | File holding the login password of [one jump host](#password-login-without-a-terminal). Repeatable or comma-separated; CLI/env replaces the TOML table |
 | `-F`, `--ssh-config <PATH>` | `SSH_CONFIG` | `ssh.config` | from ssh | SSH client config (`ssh -F`) |
 | `-J`, `--ssh-jump <HOST>` | `SSH_JUMP` | `ssh.jump` | from ssh | Jump host(s) (`ssh -J`) |
 | `--ssh-server-alive-interval <DURATION>` | `SSH_SERVER_ALIVE_INTERVAL` | `ssh.server_alive_interval` | `15s` | `ServerAliveInterval`, rounded up to whole seconds |
@@ -150,7 +152,7 @@ Other flags go before the subcommand; only `--config` may follow it.
 
 - On success, it prints `config OK: <path|none> target=<target>` (followed by any startup `NOTICE:` and MITM `WARN:` lines) to `stdout` and exits `0`.
 - On failure, it prints `config invalid: <error>` to `stderr` and exits `1`.
-- It also checks what startup checks before launching `ssh`: the MITM CA (files, passphrase, validity, and that the key matches the certificate), that each log file can be opened (without creating it), that every `--block-list` file can be read and has usable entries, that the `--error-page` template can be read, that the `ssh` program exists, that the `-i` key and `-F` config can be read, and that `ssh -G` accepts the configuration for the target. `ssh -G` evaluates the SSH config and exits without connecting. It prints the open-file `NOTICE` startup would log, too.
+- It also checks what startup checks before launching `ssh`: the MITM CA (files, passphrase, validity, and that the key matches the certificate), that each log file can be opened (without creating it), that every `--block-list` file can be read and has usable entries, that the `--error-page` template can be read, that the `ssh` program exists, that the `-i` key, `-F` config, and SSH password files can be read, and that `ssh -G` accepts the configuration for the target. `ssh -G` evaluates the SSH config and exits without connecting. It prints the open-file `NOTICE` startup would log, too.
 - `--settings-only` skips those checks, for checking a config away from the host it runs on, for example in CI: `rusty-conduit-ssh validate myhost --settings-only --config proxy.toml`.
 - If you have an SSH host alias literally named `validate`, pass it with `--target validate` so it is not parsed as the subcommand.
 
@@ -186,6 +188,7 @@ socks_port = 0
 ip_version = 4
 # port = 22
 # identity = "/home/me/.ssh/id_ed25519"
+# password_file = "/etc/rusty-conduit-ssh/ssh.pass"
 # config = "/home/me/.ssh/config"
 # jump = "jump.example.com"
 server_alive_interval = "15s"
@@ -195,6 +198,10 @@ reconnect_initial_delay = "1s"
 reconnect_max_delay = "30s"
 startup_timeout = "30s"
 # extra_args = ["-C", "-o", "BatchMode=yes"]
+
+# Jump host logins: a password file for each host, written as in `jump`
+# [ssh.jump_password_files]
+# "deploy@jump.example.com" = "/etc/rusty-conduit-ssh/jump.pass"
 
 [reverse]
 # Ports on the SSH target. 0 disables; equal non-zero ports share one listener.
@@ -269,8 +276,40 @@ rusty-conduit-ssh my-bastion
   rusty-conduit-ssh my-bastion -- -o BatchMode=yes
   ```
 
+  If the server only accepts a password, see [Password login without a terminal](#password-login-without-a-terminal).
+
 - **Extra `-o` options cannot override the options above.** `ssh` keeps the first value it sees for an option, and the generated options come first. Use `--ssh-server-alive-interval` and `--ssh-server-alive-count-max` to change keepalives.
 - **Extra arguments are never logged**, because they may contain sensitive values. Only their count appears in the startup summary.
+
+### Password login without a terminal
+
+Prefer a key. If the server only accepts a password, put it in a file that only you can read, and pass the path:
+
+```sh
+install -m 600 /dev/null ssh.pass     # then write the password into it with an editor
+rusty-conduit-ssh my-bastion --ssh-password-file ssh.pass
+```
+
+- **The password stays in the file.** `ssh` gets it through its askpass feature, so it is never in an argument, an environment variable, or a log. The file is read for each connection, so reconnects work and a changed password is picked up. It must hold only the password, on one line.
+- **Only the login password is answered.** Nothing else can be typed in this mode, not even in a terminal. Add the server to `known_hosts` first, use an agent or an unencrypted file for keys, and do not expect a password plus a 2FA code to work.
+- **Jump hosts never get the target's password.** They can use a key or have a password file of their own; see below.
+- **A refused password stops the proxy** with exit code `1` instead of retrying, and so does a prompt it cannot answer. Repeated failed logins can lock the account or ban your IP address. A restart policy (`Restart=` in systemd, `restart:` in Compose) starts it again and repeats the failed login, so limit the number of restarts. Network failures are still retried as usual.
+- **A key or agent is still tried first.** `BatchMode` is turned off for the target, because it disables password login.
+
+**Jump hosts with a password** each need their own file. Repeat the option for each host, and write the host as you would for `-J`; an alias from `~/.ssh/config` works too:
+
+```sh
+rusty-conduit-ssh alice@target.example.com \
+  -J bob@jump1.example.com,carol@jump2.example.com \
+  --ssh-password-file target.pass \
+  --ssh-jump-password-file bob@jump1.example.com=jump1.pass \
+  --ssh-jump-password-file carol@jump2.example.com=jump2.pass
+```
+
+- Leave out `--ssh-password-file` if the target itself uses a key, and leave out any jump host that does.
+- `ssh` may try a wrong jump host password three times before the proxy stops. To allow only one try, set `NumberOfPasswordPrompts 1` for that host in the SSH config.
+- `BatchMode yes` must not apply to a jump host with a password file; startup stops with an error if it does.
+- Two hosts that `ssh` sees under the same user and host name, such as two ports on `127.0.0.1`, cannot be told apart. Give one of them a `HostKeyAlias` in the SSH config.
 
 ---
 
@@ -310,13 +349,14 @@ To keep that state alive, OS-level TCP keepalive is enabled on each hop that rus
 | Situation | Behavior |
 | :--- | :--- |
 | First connection at startup | Retries until `--ssh-startup-timeout`, then exits with code `1`. Listeners are not open yet |
+| Password from a password file is refused, or `ssh` asks for something else | Stops with code `1`, at startup or on a reconnect. See [Password login without a terminal](#password-login-without-a-terminal) |
 | Tunnel drops while running | Established connections end. Listeners stay open |
 | New request while the tunnel is reconnecting | Waits for the tunnel, up to the 10-second connect timeout, and then goes through. If the tunnel is still down when the timeout runs out, HTTP clients get `502 Bad Gateway` and SOCKS clients get a failure reply |
 | New request after the tunnel has stopped (`--no-reconnect`, or during shutdown) | Fails immediately with the same `502` or SOCKS failure reply |
 | Upstream connect times out | HTTP clients get `504 Gateway Timeout` |
 | Tunnel returns | New connections work with no client changes |
 
-**`--no-reconnect`.** The process exits when the tunnel drops. It exits with code `1` if the tunnel never became ready, and `0` if it drops after startup, following an orderly drain.
+**`--no-reconnect`.** The process exits when the tunnel drops. It exits with code `1` if the tunnel never became ready, and `0` if it drops after startup, following an orderly drain. Without this option, only a failed [password file login](#password-login-without-a-terminal) stops the process.
 
 **Shutdown.** `Ctrl+C` or `SIGTERM` stops new connections and drains active ones for up to 5 seconds. `ssh` then receives `SIGTERM` and is killed if it has not exited within 3 seconds. If the reverse proxy is enabled, it drains for up to 5 more seconds after `ssh` stops.
 

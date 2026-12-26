@@ -8,6 +8,7 @@
 //! [`CliInput`] is then layered over an optional [`FileConfig`] and the built-in defaults
 //! by [`Config::merge`], and checked by [`Config::validate`].
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -138,6 +139,28 @@ impl<'de> Deserialize<'de> for SshIpVersion {
         }
 
         deserializer.deserialize_any(IpVersionVisitor)
+    }
+}
+
+/// `--ssh-jump-password-file HOST=PATH`: the password file of one jump host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JumpPasswordFile {
+    /// `[user@]host[:port]`, as it would be written for `ssh -J`.
+    pub host: String,
+    pub path: PathBuf,
+}
+
+impl FromStr for JumpPasswordFile {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('=') {
+            Some((host, path)) if !host.trim().is_empty() && !path.is_empty() => Ok(Self {
+                host: host.trim().to_owned(),
+                path: path.into(),
+            }),
+            _ => Err("expected HOST=PATH, for example alice@jump.example.com=/path".into()),
+        }
     }
 }
 
@@ -344,6 +367,19 @@ pub struct CliArgs {
     )]
     pub ssh_identity: Option<PathBuf>,
 
+    /// File containing the SSH login password (trailing newline is trimmed)
+    #[arg(long, value_name = "PATH", env = "RUSTY_CONDUIT_SSH_SSH_PASSWORD_FILE")]
+    pub ssh_password_file: Option<PathBuf>,
+
+    /// File containing the SSH login password of one jump host; repeatable or comma-separated
+    #[arg(
+        long,
+        value_name = "HOST=PATH",
+        env = "RUSTY_CONDUIT_SSH_SSH_JUMP_PASSWORD_FILE",
+        value_delimiter = ','
+    )]
+    pub ssh_jump_password_file: Vec<JumpPasswordFile>,
+
     /// SSH client config file (ssh -F)
     #[arg(
         short = 'F',
@@ -540,6 +576,9 @@ pub struct FileSshConfig {
     pub ip_version: Option<SshIpVersion>,
     pub port: Option<u16>,
     pub identity: Option<PathBuf>,
+    pub password_file: Option<PathBuf>,
+    /// Jump host to password file.
+    pub jump_password_files: Option<BTreeMap<String, PathBuf>>,
     pub config: Option<PathBuf>,
     pub jump: Option<String>,
     /// Human-readable duration such as `15s`.
@@ -678,6 +717,8 @@ pub struct Config {
     pub ssh_ip_version: SshIpVersion,
     pub ssh_port: Option<u16>,
     pub ssh_identity: Option<PathBuf>,
+    pub ssh_password_file: Option<PathBuf>,
+    pub ssh_jump_password_files: Vec<JumpPasswordFile>,
     pub ssh_config: Option<PathBuf>,
     pub ssh_jump: Option<String>,
     pub ssh_server_alive_interval: Duration,
@@ -737,6 +778,8 @@ impl fmt::Debug for Config {
             .field("ssh_ip_version", &self.ssh_ip_version)
             .field("ssh_port", &self.ssh_port)
             .field("ssh_identity", &self.ssh_identity)
+            .field("ssh_password_file", &self.ssh_password_file)
+            .field("ssh_jump_password_files", &self.ssh_jump_password_files)
             .field("ssh_config", &self.ssh_config)
             .field("ssh_jump", &self.ssh_jump)
             .field("ssh_server_alive_interval", &self.ssh_server_alive_interval)
@@ -801,6 +844,8 @@ impl Default for Config {
             ssh_ip_version: SshIpVersion::V4,
             ssh_port: None,
             ssh_identity: None,
+            ssh_password_file: None,
+            ssh_jump_password_files: Vec::new(),
             ssh_config: None,
             ssh_jump: None,
             ssh_server_alive_interval: DEFAULT_SSH_SERVER_ALIVE_INTERVAL,
@@ -1007,6 +1052,17 @@ impl Config {
                 .unwrap_or(d.ssh_ip_version),
             ssh_port: a.ssh_port.or(file.ssh.port),
             ssh_identity: a.ssh_identity.or(file.ssh.identity),
+            ssh_password_file: a.ssh_password_file.or(file.ssh.password_file),
+            ssh_jump_password_files: if a.ssh_jump_password_file.is_empty() {
+                file.ssh
+                    .jump_password_files
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(host, path)| JumpPasswordFile { host, path })
+                    .collect()
+            } else {
+                a.ssh_jump_password_file
+            },
             ssh_config: a.ssh_config.or(file.ssh.config),
             ssh_jump: a.ssh_jump.or(file.ssh.jump),
             ssh_server_alive_interval: a
@@ -1507,6 +1563,8 @@ mod tests {
         "RUSTY_CONDUIT_SSH_SSH_IP_VERSION",
         "RUSTY_CONDUIT_SSH_SSH_PORT",
         "RUSTY_CONDUIT_SSH_SSH_IDENTITY",
+        "RUSTY_CONDUIT_SSH_SSH_PASSWORD_FILE",
+        "RUSTY_CONDUIT_SSH_SSH_JUMP_PASSWORD_FILE",
         "RUSTY_CONDUIT_SSH_SSH_CONFIG",
         "RUSTY_CONDUIT_SSH_SSH_JUMP",
         "RUSTY_CONDUIT_SSH_SSH_SERVER_ALIVE_INTERVAL",
@@ -2166,6 +2224,7 @@ socks_port = 1111
 ip_version = 6
 port = 2201
 identity = "/file/id"
+password_file = "/file/pw"
 config = "/file/ssh_config"
 jump = "file-jump"
 server_alive_interval = "20s"
@@ -2193,6 +2252,7 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.ssh_ip_version, SshIpVersion::V4);
         assert_eq!(cfg.ssh_port, None);
         assert_eq!(cfg.ssh_identity, None);
+        assert_eq!(cfg.ssh_password_file, None);
         assert_eq!(cfg.ssh_config, None);
         assert_eq!(cfg.ssh_jump, None);
         assert_eq!(cfg.ssh_server_alive_interval, Duration::from_secs(15));
@@ -2216,6 +2276,7 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.ssh_ip_version, SshIpVersion::V6);
         assert_eq!(cfg.ssh_port, Some(2201));
         assert_eq!(cfg.ssh_identity, Some(PathBuf::from("/file/id")));
+        assert_eq!(cfg.ssh_password_file, Some(PathBuf::from("/file/pw")));
         assert_eq!(cfg.ssh_config, Some(PathBuf::from("/file/ssh_config")));
         assert_eq!(cfg.ssh_jump.as_deref(), Some("file-jump"));
         assert_eq!(cfg.ssh_server_alive_interval, Duration::from_secs(20));
@@ -2240,6 +2301,7 @@ extra_args = ["-o", "Compression=yes"]
             ("RUSTY_CONDUIT_SSH_SSH_IP_VERSION", "auto"),
             ("RUSTY_CONDUIT_SSH_SSH_PORT", "2202"),
             ("RUSTY_CONDUIT_SSH_SSH_IDENTITY", "/env/id"),
+            ("RUSTY_CONDUIT_SSH_SSH_PASSWORD_FILE", "/env/pw"),
             ("RUSTY_CONDUIT_SSH_SSH_CONFIG", "/env/ssh_config"),
             ("RUSTY_CONDUIT_SSH_SSH_JUMP", "env-jump"),
             ("RUSTY_CONDUIT_SSH_SSH_SERVER_ALIVE_INTERVAL", "21s"),
@@ -2258,6 +2320,7 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.ssh_ip_version, SshIpVersion::Auto);
         assert_eq!(cfg.ssh_port, Some(2202));
         assert_eq!(cfg.ssh_identity, Some(PathBuf::from("/env/id")));
+        assert_eq!(cfg.ssh_password_file, Some(PathBuf::from("/env/pw")));
         assert_eq!(cfg.ssh_config, Some(PathBuf::from("/env/ssh_config")));
         assert_eq!(cfg.ssh_jump.as_deref(), Some("env-jump"));
         assert_eq!(cfg.ssh_server_alive_interval, Duration::from_secs(21));
@@ -2280,6 +2343,7 @@ extra_args = ["-o", "Compression=yes"]
             ("RUSTY_CONDUIT_SSH_SSH_BIN", "/env/ssh"),
             ("RUSTY_CONDUIT_SSH_SSH_PORT", "2202"),
             ("RUSTY_CONDUIT_SSH_SSH_IDENTITY", "/env/id"),
+            ("RUSTY_CONDUIT_SSH_SSH_PASSWORD_FILE", "/env/pw"),
             ("RUSTY_CONDUIT_SSH_SSH_CONFIG", "/env/ssh_config"),
             ("RUSTY_CONDUIT_SSH_SSH_JUMP", "env-jump"),
             ("RUSTY_CONDUIT_SSH_NO_RECONNECT", "false"),
@@ -2298,6 +2362,8 @@ extra_args = ["-o", "Compression=yes"]
             "2203",
             "-i",
             "/cli/id",
+            "--ssh-password-file",
+            "/cli/pw",
             "-F",
             "/cli/ssh_config",
             "-J",
@@ -2325,6 +2391,7 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.ssh_ip_version, SshIpVersion::V4);
         assert_eq!(cfg.ssh_port, Some(2203));
         assert_eq!(cfg.ssh_identity, Some(PathBuf::from("/cli/id")));
+        assert_eq!(cfg.ssh_password_file, Some(PathBuf::from("/cli/pw")));
         assert_eq!(cfg.ssh_config, Some(PathBuf::from("/cli/ssh_config")));
         assert_eq!(cfg.ssh_jump.as_deref(), Some("cli-jump"));
         assert_eq!(cfg.ssh_server_alive_interval, Duration::from_secs(22));
@@ -2334,6 +2401,48 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.reconnect_max_delay, Duration::from_secs(42));
         assert_eq!(cfg.ssh_startup_timeout, Duration::from_secs(52));
         assert_eq!(cfg.ssh_extra_args, ["-o", "LogLevel=ERROR"]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn jump_password_files_follow_the_usual_precedence() {
+        let path = temp_file(
+            "[ssh]\ntarget = \"h\"\n[ssh.jump_password_files]\n\"a@j1:22\" = \"/f/1\"\nj2 = \"/f/2\"\n",
+        );
+        let toml = path.to_str().unwrap();
+        let files = |cfg: Config| -> Vec<(String, PathBuf)> {
+            cfg.ssh_jump_password_files
+                .into_iter()
+                .map(|f| (f.host, f.path))
+                .collect()
+        };
+        {
+            let _env = EnvGuard::new(&[]);
+            assert!(files(load(&[]).unwrap()).is_empty());
+            assert_eq!(
+                files(load_exact(&["--config", toml]).unwrap()),
+                [
+                    ("a@j1:22".into(), "/f/1".into()),
+                    ("j2".into(), "/f/2".into())
+                ]
+            );
+        }
+        let _env = EnvGuard::new(&[(
+            "RUSTY_CONDUIT_SSH_SSH_JUMP_PASSWORD_FILE",
+            "j3=/e/3,j4=/e/4",
+        )]);
+        assert_eq!(
+            files(load_exact(&["--config", toml]).unwrap()),
+            [("j3".into(), "/e/3".into()), ("j4".into(), "/e/4".into())]
+        );
+        let cli = ["--config", toml, "--ssh-jump-password-file", "j5=/c=5"];
+        assert_eq!(
+            files(load_exact(&cli).unwrap()),
+            [("j5".into(), "/c=5".into())]
+        );
+        for bad in ["j", "=/p", "j="] {
+            assert!(bad.parse::<JumpPasswordFile>().is_err(), "{bad}");
+        }
         fs::remove_file(path).ok();
     }
 
