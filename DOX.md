@@ -234,6 +234,7 @@ Run before any commit (mirrors `.github/workflows/ci.yml`; `release.yml` re-runs
 - `cargo fmt --check`
 - `cargo clippy --all-targets --locked -- -D warnings`
 - `cargo test --locked`
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
 - `python3 scripts/check-pure-rust-crypto.py`
 - `docker build .` when `Dockerfile` or the build layout changes.
 

@@ -1,13 +1,13 @@
 //! Reverse proxy: a local HTTP/HTTPS + SOCKS4/4a/5 server published on the SSH target with
 //! `ssh -R`, so clients there egress through this machine.
 //!
-//! It is a second engine [`Server`] whose [`RoutingState`] egresses through the built-in
+//! It is a second engine `Server` whose [`RoutingState`] egresses through the built-in
 //! `direct` profile only. The forward path's tunnel profile must never be used here because
 //! that would send traffic straight back to the SSH target. MITM therefore gets its own state
 //! and certificate cache.
 //!
 //! The reverse allow/block filter is handed to the direct dialer only (through
-//! [`DialerOptions`], not [`RoutingInput::filter`]): the dialer checks the requested name and
+//! `DialerOptions`, not `RoutingInput::filter`): the dialer checks the requested name and
 //! every locally resolved IP, so an IP/CIDR-only allowlist still admits a hostname that
 //! resolves into it, and DNS-to-blocked-IP bypasses are refused.
 
