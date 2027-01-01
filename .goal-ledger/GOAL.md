@@ -4,7 +4,7 @@
 - Goal ID: 20270101-ssh-zero-ux-security
 - Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-ssh` (F-19, F-20, F-18, F-28, F-30) with regression tests and updated DOX contracts.
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
-- Goal status: executing
+- Goal status: awaiting-acceptance
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: phase-0004
 
@@ -30,17 +30,17 @@
 - [done] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0004 done
+- Current position: awaiting-acceptance (Gate D passed)
 - Next role: planner
-- Next action: review phase-0004 and continue
-- Last verified evidence: full verification suite exits 0 (fmt, clippy, 229 tests, rustdoc, PURE_RUST_CRYPTO_OK)
+- Next action: await user acceptance and optional squash choice
+- Last verified evidence: Gate D full CI suite passed (fmt, clippy, 229 tests = 153 unit + 76 integration, rustdoc -D warnings, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 
 ## Review
-- Reviewed by: none
-- Verification result: none
-- Diff reviewed: none
-- Findings: none
+- Reviewed by: Antigravity (Gemini Neon High, planner)
+- Verification result: PASS — all 5 CI checks exit 0 (229 tests, rustdoc -D warnings, PURE_RUST_CRYPTO_OK)
+- Diff reviewed: 6b567df06dbc081db2debf629d97f93b0280e2e0..HEAD (all 15 changed files reviewed; zero scope drift)
+- Findings: none (note: docs/USER-GUIDE-ADVANCED.md can mention the 4 MiB/64 KiB regular-file limits and --ssh-socks-bind notice on the next release docs pass)
 
 ## Log
 - created ledger with 4 phases
@@ -55,3 +55,4 @@
 - phase-0003 done: notice for every non-loopback `--ssh-socks-bind`, 150 ms `ssh -D` settle, `--config` (4 MiB) and `--mitm-ca-passphrase-file` (64 KiB) limited to regular files
 - planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
 - phase-0004 done: `DOX.md` matches the hardening of phases 1-3; full verification suite exits 0
+- Gate D planner review passed clean; transitioned to awaiting-acceptance
