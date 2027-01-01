@@ -1,10 +1,12 @@
 # rusty-conduit-ssh
 
-**A single-binary HTTP/HTTPS and SOCKS4/4a/5 forward proxy that sends all upstream traffic and DNS through an auto-reconnecting `ssh -NT4D` tunnel, with optional pure-Rust HTTPS MITM inspection.**
+**A single-binary HTTP/HTTPS and SOCKS4/4a/5 proxy daemon that tunnels all traffic and DNS through an auto-reconnecting `ssh -D` connection—with optional `ssh -R` reverse proxies and pure-Rust HTTPS MITM.**
 
 [![Release](https://img.shields.io/github/v/release/RustyConduit/rusty-conduit-ssh)](https://github.com/RustyConduit/rusty-conduit-ssh/releases)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 [![Website](https://img.shields.io/badge/website-rustyconduit.lazyway.io-2563eb)](https://rustyconduit.lazyway.io/)
+
+[Releases](https://github.com/RustyConduit/rusty-conduit-ssh/releases) · [Basic Guide](docs/USER-GUIDE-BASIC.md) · [Advanced Reference](docs/USER-GUIDE-ADVANCED.md) · [Docker Guide](docs/DOCKER-GUIDE.md) · [Sizing](docs/PERFORMANCE-AND-SIZING.md) · [Desktop App](https://github.com/RustyConduit/rusty-conduit-gui)
 
 > [!IMPORTANT]
 > **For development, testing, labs, and homelabs.** These tools are well tested and built
@@ -13,146 +15,72 @@
 
 ---
 
-## Why rusty-conduit-ssh?
+<p align="center">
+  <img src="https://raw.githubusercontent.com/RustyConduit/rusty-conduit-series/main/site/img/flow-ssh.svg" alt="Apps connect to rusty-conduit-ssh on 127.0.0.1, which maintains an auto-reconnecting ssh -D tunnel to a bastion so private hosts and internal DNS names resolve on the bastion">
+</p>
 
-- **Your real `ssh`, unchanged:** It runs the system OpenSSH client, so `~/.ssh/config`, `ssh-agent`, `ProxyJump`, FIDO2 keys, and interactive password or 2FA prompts all keep working. For servers that only accept a password, `--ssh-password-file` logs in unattended; see [Password login without a terminal](docs/USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
-- **Blocklists:** Block ads, trackers, and malware on the forward proxy with lists you download (`--block-list <PATH>`): plain domain lists, hosts files, or AdGuard DNS filters. Changed files apply without a restart; see [the basic guide](docs/USER-GUIDE-BASIC.md#block-ads-trackers-and-malware-with-blocklists).
-- **Auto-reconnect:** A supervisor restarts `ssh` with exponential backoff whenever the tunnel drops, and keepalives detect dead links. A request that arrives while the tunnel is reconnecting waits for it, up to the 10-second connect timeout, instead of failing at once.
-- **No orphaned `ssh`:** If the proxy is killed (`kill -9`, a crash, the out-of-memory killer), `ssh` is stopped too, so it can't keep holding the `-R` ports. Linux uses a parent-death signal, Windows a Job Object, and macOS a small watchdog process; see the [Advanced User Guide](docs/USER-GUIDE-ADVANCED.md#4-reconnect-and-keepalive-tuning) for the macOS `pkill -9` caveat.
-- **Every protocol on your side:** Plain HTTP forwarding, HTTPS `CONNECT`, SOCKS4, SOCKS4a, and SOCKS5, on separate ports (`3128` / `1080`) or **auto-multiplexed on one port**.
-- **No local DNS lookups for proxied hosts:** Hostnames are handed to the tunnel as names and resolved on the SSH target.
-- **Optional reverse proxy (`ssh -R`):** The same process and SSH connection can also expose an HTTP/HTTPS and SOCKS proxy on the SSH target, so clients there egress through your machine.
-- **Opt-in HTTPS MITM:** Off by default and never auto-generates a CA. Bring a PEM or PKCS#12 CA to inspect HTTP/1.1 and HTTP/2 traffic. TLS is pure Rust (`rustls` + `ring`), with no OpenSSL. Upstream certificates are verified strictly by default; for lab or self-signed origins, `--mitm-insecure-host <RULE>` (TOML `[mitm] insecure_hosts`) skips verification only for matching hosts, IPs, or CIDRs, and `--mitm-insecure` (TOML `[mitm] insecure = true`) blindly trusts every upstream — **unsafe**, and logged as a startup warning. `--mitm-bypass-host <RULE>` (TOML `[mitm] bypass_hosts`) keeps matching sites, such as certificate-pinned or banking hosts, as opaque tunnels that are never intercepted.
-- **Your own error pages:** Swap the built-in HTML for proxy-generated errors (`400`, `403`, `502`, `504`, …) on the forward and reverse proxies with `--error-page <PATH>` (`RUSTY_CONDUIT_SSH_ERROR_PAGE`, TOML `error_page`), using the `{{status}}`, `{{reason}}`, `{{message}}`, and `{{target}}` placeholders (HTML-escaped). Responses from upstream origins are never altered.
-- **Survives long silent connections:** No idle timeout on established connections, plus TCP keepalive on forward and reverse sockets (default `60s` idle, then `10s` × `5` probes), so NAT, firewalls, and VPNs don't drop agents waiting on slow responses.
-- **Built for operators:** `CLI > env > TOML` configuration, six log levels, `text` (logfmt) or `json` (NDJSON) access logs, graceful shutdown, and connection and certificate-cache caps.
+## Highlights
 
----
+- **Your real OpenSSH, unchanged:** Uses the system `ssh` client so `~/.ssh/config`, `ssh-agent`, `ProxyJump`, FIDO2 keys, and interactive 2FA all work—plus `--ssh-password-file` and `--ssh-jump-password-file` for unattended password logins.
+- **Auto-reconnect & zero orphaned `ssh`:** Restarts dropped tunnels with jittered backoff while queuing incoming requests, and cleans up `ssh` automatically even if the proxy crashes or is killed (`PR_SET_PDEATHSIG` on Linux, Job Object on Windows, watchdog on macOS).
+- **Remote DNS & every local protocol:** Serves HTTP, HTTPS `CONNECT`, SOCKS4, SOCKS4a, and SOCKS5 on separate ports (`3128` / `1080`) or **auto-multiplexed on one port**, forwarding hostnames unresolved so DNS happens on the bastion.
+- **Reverse proxy (`ssh -R`):** Expose an HTTP/HTTPS and SOCKS proxy on the SSH target over the same connection so air-gapped build boxes or remote VMs can egress through your machine—with independent reverse allow/block filters.
+- **Live blocklists & opt-in MITM:** Load domain, hosts, or AdGuard DNS blocklists (`--block-list`) on the forward proxy with live reload, and optionally inspect HTTPS with your own CA (`rustls` + `ring`, zero OpenSSL).
+- **Built for operators & Docker:** `CLI > env > TOML` config, `validate` pre-flight checks, `text` (logfmt) or `json` (NDJSON) access logs, custom error pages, and multi-arch Docker images (`amd64` / `arm64`).
 
-## Quick Start
+## Try it in 60 seconds
 
-### 1. Install
-
-Download a prebuilt binary from **[Releases](https://github.com/RustyConduit/rusty-conduit-ssh/releases)**, run with Docker (includes `openssh-client` and `ca-certificates` on Ubuntu 26.04 LTS), or build from source with Rust (requires an OpenSSH `ssh` client at runtime):
-
-```sh
-# Docker (multi-arch: linux/amd64, linux/arm64); see the Docker Guide for the ssh/ directory
-docker run --rm \
-  -p 127.0.0.1:3128:3128 \
-  -p 127.0.0.1:1080:1080 \
-  -v "$PWD/ssh:/ssh:ro" \
-  ghcr.io/rustyconduit/rusty-conduit-ssh:2 my-bastion -F /ssh/config
-
-# Or build from source
-cargo install --path .
-```
-
-### 2. Run
+Download a prebuilt binary from **[Releases](https://github.com/RustyConduit/rusty-conduit-ssh/releases)**, build with `cargo install --path .`, or run with Docker:
 
 ```sh
 # Any destination ssh accepts: a ~/.ssh/config alias, host, or user@host
 rusty-conduit-ssh my-bastion
+
+# In another terminal (DNS resolves on the bastion)
+curl -x http://127.0.0.1:3128 http://grafana.homelab.internal/
+curl --socks5-hostname 127.0.0.1:1080 http://grafana.homelab.internal/
 ```
 
-The defaults are `127.0.0.1:3128` (HTTP/HTTPS) and `127.0.0.1:1080` (SOCKS4/4a/5), with MITM off. Listeners open once the tunnel is ready. Authentication must finish within `--ssh-startup-timeout` (default `30s`).
-
-### 3. Test
+With Docker (multi-arch `amd64` / `arm64`; see the [Docker Guide](docs/DOCKER-GUIDE.md) for preparing `ssh/`):
 
 ```sh
-curl -x http://127.0.0.1:3128 http://example.com/              # Plain HTTP
-curl -x http://127.0.0.1:3128 https://example.com/             # Opaque HTTPS CONNECT
-curl --socks5-hostname 127.0.0.1:1080 https://example.com/     # SOCKS5 (remote DNS)
-curl --socks4a 127.0.0.1:1080 http://example.com/              # SOCKS4a (remote DNS)
+docker run --rm \
+  -p 127.0.0.1:3128:3128 -p 127.0.0.1:1080:1080 \
+  -v "$PWD/ssh:/ssh:ro" \
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 my-bastion -F /ssh/config
 ```
 
-> Use `--socks5-hostname` or `socks5h://`, not `--socks5`. With plain `--socks5`, `curl` resolves the name locally before the proxy ever sees it.
-
-### Common variations
+Share your connection with the remote host over `ssh -R` while blocking your LAN:
 
 ```sh
-# One port for HTTP, HTTPS, and SOCKS
-rusty-conduit-ssh my-bastion --http-port 8888 --socks-port 8888
-
-# Common ssh options have their own flags
-rusty-conduit-ssh user@host -p 2222 -i ~/.ssh/id_ed25519 -J jump.example.com
-
-# Anything else goes to ssh verbatim after --
-rusty-conduit-ssh my-bastion -- -v -C -o BatchMode=yes
-
-# Log in with a password and no terminal (prefer a key where you can)
-rusty-conduit-ssh user@host --ssh-password-file ~/.ssh/host.pass
-
-# The same through a jump host that also needs a password
-rusty-conduit-ssh user@host -J me@jump.example.com --ssh-password-file ~/.ssh/host.pass \
-  --ssh-jump-password-file me@jump.example.com="$HOME/.ssh/jump.pass"
-
-# Also let clients on the SSH target egress through this machine, on one remote port
-rusty-conduit-ssh my-bastion --reverse-http-port 8888 --reverse-socks-port 8888
-
-# Reverse proxy only, with no local forward listeners
-rusty-conduit-ssh my-bastion --http-port 0 --socks-port 0 --reverse-http-port 8888
-
-# Reverse proxy with a blocklist so remote clients cannot reach your loopback or LAN
 rusty-conduit-ssh my-bastion --reverse-http-port 8888 --reverse-socks-port 8888 \
   --reverse-block 127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
-
-# Check a configuration without starting ssh
-rusty-conduit-ssh validate myhost --config proxy.toml
 ```
 
-On the SSH target, use the reverse proxy like any other:
+*(For single-port multiplexing, jump hosts, password files, and reverse-only mode, see the [Basic User Guide](docs/USER-GUIDE-BASIC.md) and [Advanced Reference](docs/USER-GUIDE-ADVANCED.md).)*
 
-```sh
-curl -x http://127.0.0.1:8888 https://example.com/
-curl --socks5-hostname 127.0.0.1:8888 https://example.com/
-```
+## Security at a glance
 
----
+- **No inbound authentication.** Keep the default `127.0.0.1` bind or firewall any non-loopback listener.
+- **Reverse proxy (`ssh -R`) exposes your network** to anyone who can reach its remote port. Keep `--reverse-bind 127.0.0.1`, set `GatewayPorts clientspecified` on the SSH server, and pair it with `--reverse-block`.
+- **MITM decrypts traffic.** Off by default; use only on authorized traffic and protect your CA key.
 
-## Architecture
+## Part of the RustyConduit family
 
-```text
- clients                     rusty-conduit-ssh                     SSH target
-┌────────┐   HTTP/HTTPS   ┌─────────────────────┐
-│ curl   │ ─────────────► │ listeners + mux     │
-│ browser│   SOCKS4/4a/5  │ HTTP / SOCKS / MITM │
-│ tools  │ ─────────────► │         │           │
-└────────┘                │         ▼           │   SSH    ┌─────────┐
-                          │  SOCKS5 dialer ───► ssh -D ──► │  sshd   │ ─► internet
-                          │  (hostnames as-is)  │          │ (DNS)   │
-                          │  ssh supervisor     │          └─────────┘
-                          └─────────────────────┘
-```
-
-- The **supervisor** runs `ssh -N -T -4 -D <local-port>`, confirms the SOCKS listener answers, and restarts `ssh` when it exits.
-- The **listeners** accept client connections. When both ports match, the first byte of each connection selects the protocol.
-- The **dialer** opens every upstream connection through the `ssh -D` listener and passes hostnames unresolved.
-- The optional **reverse proxy** listens on an ephemeral local loopback port, is published on the SSH target with `ssh -R`, and dials directly from your machine. It never uses the `ssh -D` path, so traffic cannot loop.
-- **Nothing is cached** except MITM leaf certificates, which are bounded by a TTL and an entry cap.
-
----
-
-## Security notes
-
-- There is **no proxy authentication**. Keep the default loopback bind, or restrict access with a firewall if you use `--bind` with another address.
-- The **reverse proxy** lets anyone who can reach its remote port connect to whatever your machine can reach, **including services on your loopback interface and LAN**. Keep the default `--reverse-bind 127.0.0.1`, and enable it only on SSH targets whose local users you trust. The SSH server has the final say on the bind address: with `GatewayPorts yes` in its `sshd_config`, it listens on **all interfaces even when you request `127.0.0.1`**. Use `GatewayPorts clientspecified` on those targets. See the [Advanced User Guide](docs/USER-GUIDE-ADVANCED.md#security) for details.
-- Your machine still resolves the **SSH target's own hostname**, because `ssh` must reach it before the tunnel exists.
-- MITM decrypts traffic. Only use it on systems and traffic you are authorized to inspect, and protect the CA private key.
-
----
+- Want **visual multi-hop SSH jump chains**, 3-node `-L` / `-R` port-forward schematics, and built-in pure-Rust SSH with **zero `~/.ssh` dependence**? Use the **[RustyConduit Desktop App](https://github.com/RustyConduit/rusty-conduit-gui)**.
+- Need rule-based routing across direct, SSH, and corporate upstreams with failover? Put **[rusty-conduit-switch](https://github.com/RustyConduit/rusty-conduit-switch)** in front of `rusty-conduit-ssh`.
+- Looking for full Docker Compose stacks and HAProxy scale-out labs? Start at **[rusty-conduit-series](https://github.com/RustyConduit/rusty-conduit-series)**.
 
 ## Documentation
 
 | Guide | What's inside |
 | :--- | :--- |
-| **[Basic User Guide](docs/USER-GUIDE-BASIC.md)** | Installing, connecting browsers and CLI tools, SSH login basics, everyday options, and sharing your connection with the SSH target |
-| **[Advanced User Guide](docs/USER-GUIDE-ADVANCED.md)** | Full CLI/env/TOML reference, SSH launch details, reconnect and keepalive tuning, DNS behavior, HTTPS MITM, the reverse proxy, logging, custom error pages, and a security checklist |
-| **[MITM CA Guide](docs/MITM-CA-GUIDE.md)** | Generating your own PEM or PKCS#12 CA with `openssl` and trusting it on Linux, macOS, Windows, and Firefox |
-| **[Performance, Footprint & Sizing](docs/PERFORMANCE-AND-SIZING.md)** | Measured CPU/RAM footprint of the proxy and its `ssh` process, `ulimit -n` and `somaxconn` limits, sizing, and resource caps |
-| **[Docker Guide](docs/DOCKER-GUIDE.md)** | Images, giving the container its SSH files, `docker run` and Compose examples, the reverse proxy, MITM, limits, and health checks |
-
----
+| **[Basic User Guide](docs/USER-GUIDE-BASIC.md)** | Installing, connecting browsers & CLIs, SSH login basics, everyday flags, blocklists, and reverse proxies |
+| **[Advanced User Guide](docs/USER-GUIDE-ADVANCED.md)** | Complete CLI / env / TOML reference, unattended password logins, reconnect & keepalive tuning, DNS behavior, MITM, reverse proxy details, and security checklist |
+| **[MITM CA Guide](docs/MITM-CA-GUIDE.md)** | Generating a PEM or PKCS#12 CA with `openssl` and trusting it on Linux, macOS, Windows, and Firefox |
+| **[Performance, Footprint & Sizing](docs/PERFORMANCE-AND-SIZING.md)** | Measured CPU/RAM footprint of proxy + `ssh`, `ulimit -n` and `somaxconn` limits, and sizing |
+| **[Docker Guide](docs/DOCKER-GUIDE.md)** | Images, mounting SSH keys & password files, Compose recipes, reverse proxy, MITM, and health checks |
 
 ## License
 
-BSD-3-Clause. See [LICENSE](LICENSE).
+BSD-3-Clause — see [LICENSE](LICENSE).
