@@ -16,7 +16,7 @@
 ---
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/RustyConduit/rusty-conduit-series/main/site/img/flow-ssh.svg" alt="Apps connect to rusty-conduit-ssh on 127.0.0.1, which maintains an auto-reconnecting ssh -D tunnel to a bastion so private hosts and internal DNS names resolve on the bastion">
+  <img src="https://raw.githubusercontent.com/RustyConduit/rusty-conduit-series/main/site/img/flow-ssh.svg" alt="Apps connect to rusty-conduit-ssh on 127.0.0.1, which maintains an auto-reconnecting SSH tunnel to a bastion so private hosts and internal DNS names resolve on the bastion">
 </p>
 
 ## Highlights
