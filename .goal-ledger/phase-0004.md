@@ -1,6 +1,6 @@
 # phase-0004 — Update DOX contracts and run full verification
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0001, phase-0002, phase-0003
 - Goal: Refresh `DOX.md` to reflect phases 1–3 accurately and run the full `rusty-conduit-ssh` CI verification suite.
@@ -16,7 +16,7 @@
 - Out: `src/`, `tests/`, `Cargo.toml`, `Cargo.lock`, `.github/`
 
 ## Sub-tasks
-1. [todo] Review `git diff` from phases 1–3 against `DOX.md` and update the affected Feature Map / Project Contracts bullets (`Parent-death guard`, `Password login without a terminal`, `SSH tunnel supervisor`, `Configuration`) so no doc contradicts the hardened behavior — done when: every changed behavior from phases 1–3 is accurately reflected in `DOX.md`.
+1. [ongoing] Review `git diff` from phases 1–3 against `DOX.md` and update the affected Feature Map / Project Contracts bullets (`Parent-death guard`, `Password login without a terminal`, `SSH tunnel supervisor`, `Configuration`) so no doc contradicts the hardened behavior — done when: every changed behavior from phases 1–3 is accurately reflected in `DOX.md`.
 2. [todo] Run the full `DOX.md` verification suite from the project root and record exact results in `## Evidence` — done when: every command in `## Verify` exits 0.
 
 ## Verify

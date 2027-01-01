@@ -27,12 +27,12 @@
 - [done] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
 - [done] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
 - [done] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
-- [todo] phase-0004 — Update DOX contracts and run full verification
+- [ongoing] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0004 delegated
+- Current position: phase-0004 executing
 - Next role: executor
-- Next action: execute phase-0004
+- Next action: finish phase-0004
 - Last verified evidence: planner verified phase-0003 diff (f23ac84) and re-ran verify suite (110 unit + 11 validate_cmd + 8 ssh_tunnel_proxy passed)
 - Blockers: none
 
