@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0002 done
-- Next role: planner
-- Next action: review phase-0002 and continue
-- Last verified evidence: phase-0002 `## Verify` passed (39 askpass::/ssh:: tests, 8 ssh_password_file tests, PURE_RUST_CRYPTO_OK); full `cargo test --locked` passed
+- Current position: phase-0003 delegated
+- Next role: executor
+- Next action: execute phase-0003
+- Last verified evidence: planner verified phase-0002 diff (63597e8, +2 lines Cargo.lock) and re-ran verify suite (39 unit + 8 ssh_password_file tests, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 
 ## Review
@@ -49,3 +49,4 @@
 - phase-0001 done: macOS watchdog and `request_terminate` PID guards, `EINTR` retry, 5 new unit tests
 - planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
 - phase-0002 done: per-attempt askpass nonce, 64 KiB caps on stderr lines and password files, stricter prompt matching, zeroized passwords
+- planner accepted phase-0002 and delegated phase-0003 to herdr-subagent claude (opus, effort=high)
