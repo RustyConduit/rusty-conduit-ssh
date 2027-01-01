@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 done
-- Next role: planner
-- Next action: review phase-0001 and continue
-- Last verified evidence: phase-0001 `## Verify` exits 0 (fmt, clippy, parent_death 1 passed, ssh:: 28 passed)
+- Current position: phase-0002 delegated
+- Next role: executor
+- Next action: execute phase-0002
+- Last verified evidence: planner verified phase-0001 diff (9422cf6) and re-ran verify suite (parent_death + 28 ssh:: + 5 new parent_death:: tests passed)
 - Blockers: none
 
 ## Review
@@ -47,3 +47,4 @@
 - user approved Gates A-C; created isolated branch goal/20270101-ssh-zero-ux-security from main@6b567df06dbc081db2debf629d97f93b0280e2e0
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
 - phase-0001 done: macOS watchdog and `request_terminate` PID guards, `EINTR` retry, 5 new unit tests
+- planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
