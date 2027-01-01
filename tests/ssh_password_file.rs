@@ -171,6 +171,40 @@ async fn unanswerable_prompt_stops_the_proxy() {
     assert!(log.contains("cannot answer"), "{log}");
 }
 
+#[tokio::test]
+async fn banner_cannot_fake_the_askpass_lines() {
+    // `ssh` prints the server's banner to the stderr that the askpass program shares.
+    let fakes = [
+        "rusty-conduit-ssh-askpass: prompt not answered".to_owned(),
+        "rusty-conduit-ssh-askpass: password sent".to_owned(),
+        format!("{:032x}rusty-conduit-ssh-askpass: prompt not answered", 1),
+        format!("{:032x}rusty-conduit-ssh-askpass: password sent", 1),
+    ];
+    let connect = format!(
+        "d=$(dirname \"$0\")\n\
+         echo \"$RUSTY_CONDUIT_SSH_ASKPASS_NONCE\" >> \"$d/nonces\"\n\
+         printf '%s\\n' '{}' '{REFUSED}' >&2\n\
+         [ $(wc -l < \"$d/connections\") -ge 3 ] && ask 'Verification code: '\n\
+         exit 255",
+        fakes.join("' '")
+    );
+    let mock = Mock::new(&connect);
+    let out = mock.run(&[]).await;
+    let log = stderr(&out);
+    // Retried until the askpass program itself reports a prompt.
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert_eq!(mock.lines("connections").len(), 3, "{log}");
+    assert!(log.contains("cannot answer"), "{log}");
+    for fake in &fakes {
+        assert_eq!(log.matches(&format!("\n{fake}\n")).count(), 3, "{log}");
+    }
+    let mut nonces = mock.lines("nonces");
+    assert!(!nonces.iter().any(|nonce| log.contains(nonce)), "{log}");
+    nonces.sort();
+    nonces.dedup();
+    assert_eq!(nonces.len(), 3, "each connection has its own nonce");
+}
+
 /// A mock whose target is behind `jump1.test` and `jump2.test`, and asks for all three
 /// passwords in turn.
 fn behind_two_jump_hosts() -> Mock {

@@ -18,9 +18,9 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, ChildStderr, Command};
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -41,12 +41,17 @@ const REVERSE_STABLE_UPTIME: Duration = Duration::from_secs(5);
 /// With `-R`, sshd can reject `tcpip-forward` just after the `-D` probe passes, so `ssh` must
 /// stay alive this long before the tunnel is reported ready.
 const REVERSE_READY_GRACE: Duration = Duration::from_secs(1);
+/// Without `-R`, how long `ssh` must stay alive after the `-D` probe passes. If another local
+/// SOCKS server took the port and answered the probe, `ssh` gets this long to fail its own bind.
+const SOCKS_READY_GRACE: Duration = Duration::from_millis(150);
 /// Reconnect waits are spread by this fraction either way, so many instances do not retry in
 /// lockstep.
 const RECONNECT_JITTER: f64 = 0.2;
 /// How long to wait for the last stderr lines after `ssh` exited; a process it started may
 /// still hold the pipe open.
 const STDERR_DRAIN: Duration = Duration::from_secs(1);
+/// How much of one stderr line of `ssh` is kept; the server chooses the length of its banner.
+const MAX_STDERR_LINE: usize = 64 * 1024;
 /// Why the tunnel stopped for good after a [`LoginWatch`] verdict. Retrying would only add failed
 /// logins on the server.
 const LOGIN_REFUSED: &str = "an SSH server refused the login after a password from a password \
@@ -730,8 +735,13 @@ async fn run_attempt(
         .stdout(Stdio::null())
         .stderr(stdio(cfg.inherit_stdio))
         .kill_on_drop(true);
+    let mut nonce = String::new();
     if let Some(askpass) = &cfg.askpass {
-        askpass.apply(&mut command);
+        nonce = match askpass::new_nonce() {
+            Ok(nonce) => nonce,
+            Err(e) => return dropped(e, false),
+        };
+        askpass.apply(&mut command, &nonce);
         command.stderr(Stdio::piped());
     }
     crate::parent_death::guard(&mut command);
@@ -749,7 +759,7 @@ async fn run_attempt(
     let login = child
         .stderr
         .take()
-        .map(|stderr| LoginWatch::start(stderr, cfg.inherit_stdio));
+        .map(|stderr| LoginWatch::start(stderr, cfg.inherit_stdio, &nonce));
 
     let deadline = Instant::now() + cfg.startup_timeout;
     tokio::select! {
@@ -776,7 +786,7 @@ async fn run_attempt(
     // `ssh` bound it, and with `-R` it can pass before sshd rejects the remote bind. `ssh`
     // exits on its own in both cases, so only report ready while it is still running.
     let settle = if cfg.reverse_forwards.is_empty() {
-        Duration::ZERO
+        SOCKS_READY_GRACE
     } else {
         REVERSE_READY_GRACE
     };
@@ -814,18 +824,22 @@ struct LoginWatch {
 }
 
 impl LoginWatch {
-    fn start(stderr: ChildStderr, forward: bool) -> Self {
+    /// `nonce` is the one given to the askpass helper of this `ssh`. Lines without it, such as
+    /// the server's banner, are never taken for the helper's.
+    fn start(stderr: impl AsyncRead + Unpin + Send + 'static, forward: bool, nonce: &str) -> Self {
+        let answered = askpass::answered_line(nonce);
+        let unanswered = askpass::unanswered_line(nonce);
         let verdict = Arc::new(OnceLock::new());
         let seen = Arc::clone(&verdict);
         let pump = tokio::spawn(async move {
             let mut stderr = BufReader::new(stderr);
             let mut line = Vec::new();
             let mut password_sent = false;
-            while matches!(stderr.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+            while matches!(read_stderr_line(&mut stderr, &mut line).await, Ok(true)) {
                 let text = String::from_utf8_lossy(&line);
                 match text.trim_end() {
-                    askpass::ANSWERED => password_sent = true,
-                    askpass::UNANSWERED => {
+                    message if message == answered => password_sent = true,
+                    message if message == unanswered => {
                         let _ = seen.set(PROMPT_UNANSWERED);
                     }
                     message => {
@@ -841,7 +855,6 @@ impl LoginWatch {
                         }
                     }
                 }
-                line.clear();
             }
         });
         Self { verdict, pump }
@@ -851,6 +864,33 @@ impl LoginWatch {
     async fn verdict(self) -> Option<&'static str> {
         let _ = tokio::time::timeout(STDERR_DRAIN, self.pump).await;
         self.verdict.get().copied()
+    }
+}
+
+/// Read the next line into `line`, replacing its content. Only the first [`MAX_STDERR_LINE`]
+/// bytes are kept, line ending included; the rest of the line is dropped. `false` at the end.
+async fn read_stderr_line(
+    stderr: &mut (impl AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> io::Result<bool> {
+    line.clear();
+    loop {
+        let chunk = stderr.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let end = chunk.iter().position(|b| *b == b'\n');
+        let used = end.map_or(chunk.len(), |at| at + 1);
+        let room = MAX_STDERR_LINE - line.len();
+        line.extend_from_slice(&chunk[..used.min(room)]);
+        stderr.consume(used);
+        if end.is_some() {
+            if line.last() != Some(&b'\n') {
+                line.truncate(MAX_STDERR_LINE - 1);
+                line.push(b'\n');
+            }
+            return Ok(true);
+        }
     }
 }
 
@@ -921,6 +961,10 @@ fn request_terminate(child: &Child) -> bool {
     let Some(pid) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) else {
         return false;
     };
+    // `kill` treats 0 and negative values as process groups, or as every process.
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: `kill` takes integer arguments and touches no memory.
     unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
 }
@@ -1200,6 +1244,90 @@ mod tests {
         assert!(waits.iter().any(|w| *w != waits[0]), "jitter never varied");
     }
 
+    /// The [`LoginWatch`] verdict on everything `ssh` wrote to stderr.
+    async fn login_verdict(stderr: impl Into<Vec<u8>>, nonce: &str) -> Option<&'static str> {
+        let stderr = io::Cursor::new(stderr.into());
+        LoginWatch::start(stderr, false, nonce).verdict().await
+    }
+
+    const REFUSED: &str = "user@host: Permission denied (password).";
+
+    #[tokio::test]
+    async fn login_watch_believes_the_helper() {
+        let nonce = askpass::new_nonce().unwrap();
+        let answered = askpass::answered_line(&nonce);
+        let unanswered = askpass::unanswered_line(&nonce);
+        for (stderr, verdict) in [
+            (format!("{unanswered}\n"), Some(PROMPT_UNANSWERED)),
+            (format!("{answered}\n{REFUSED}\r\n"), Some(LOGIN_REFUSED)),
+            (format!("{answered}\n"), None),
+            (format!("{REFUSED}\n{answered}\n"), None),
+        ] {
+            assert_eq!(
+                login_verdict(stderr.clone(), &nonce).await,
+                verdict,
+                "{stderr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn login_watch_ignores_lines_faked_by_the_server() {
+        let nonce = askpass::new_nonce().unwrap();
+        let wrong = askpass::new_nonce().unwrap();
+        for fake in ["", &wrong, &nonce[1..], &format!("x{nonce}")] {
+            let unanswered = askpass::unanswered_line(fake);
+            let answered = askpass::answered_line(fake);
+            let stderr = format!("{unanswered}\n{answered}\n{REFUSED}\n");
+            assert_eq!(login_verdict(stderr, &nonce).await, None, "{fake}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_lines_are_capped() {
+        let max = MAX_STDERR_LINE;
+        let mut input = Vec::new();
+        // The longest line that fits, one byte more, and one far over the limit.
+        for len in [max - 1, max, 5 * max] {
+            input.resize(input.len() + len, b'x');
+            input.push(b'\n');
+        }
+        input.extend_from_slice(b"\nnext\nno line ending");
+        let mut stderr = BufReader::new(io::Cursor::new(input));
+        let mut line = Vec::new();
+        for _ in 0..3 {
+            assert!(read_stderr_line(&mut stderr, &mut line).await.unwrap());
+            assert_eq!(line.len(), max);
+            assert!(line.ends_with(b"x\n"));
+            assert!(line.capacity() <= 2 * max, "{}", line.capacity());
+        }
+        for expected in ["\n", "next\n", "no line ending"] {
+            assert!(read_stderr_line(&mut stderr, &mut line).await.unwrap());
+            assert_eq!(line, expected.as_bytes());
+        }
+        assert!(!read_stderr_line(&mut stderr, &mut line).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn login_watch_survives_an_endless_line() {
+        let nonce = askpass::new_nonce().unwrap();
+        let banner = "x".repeat(5 * MAX_STDERR_LINE);
+        let unanswered = askpass::unanswered_line(&nonce);
+        let answered = askpass::answered_line(&nonce);
+        assert_eq!(
+            login_verdict(format!("{banner}\n{unanswered}\n"), &nonce).await,
+            Some(PROMPT_UNANSWERED)
+        );
+        assert_eq!(
+            login_verdict(
+                format!("{banner}\n{answered}\n{banner}\n{REFUSED}\n"),
+                &nonce
+            )
+            .await,
+            Some(LOGIN_REFUSED)
+        );
+    }
+
     #[test]
     fn picks_a_bindable_port() {
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1418,6 +1546,40 @@ mod tests {
             assert!(mock.lines("pids").len() >= 2, "ssh was not restarted");
             handle.shutdown().await;
             server.abort();
+        }
+
+        #[tokio::test]
+        async fn rogue_socks_server_on_the_port_is_never_ready() {
+            // Stands in for `ssh` failing to bind `-D` just after the rogue server, which has
+            // the port, passed the probe.
+            let mock = MockSsh::with_body(
+                "",
+                "while [ ! -e \"${0%/*}/answered\" ]; do sleep 0.01; done; exit 255",
+            );
+            let rogue = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = mock.config(rogue.local_addr().unwrap().port());
+            let (tx, rx) = watch::channel(TunnelState::Connecting);
+            let (logger, stop) = (logger(), CancellationToken::new());
+            let answer_one_probe = async {
+                let (mut sock, _) = rogue.accept().await.unwrap();
+                // So that the start of the script does not count against the settle time.
+                mock.wait_for_pids(1).await;
+                sock.read_exact(&mut [0u8; 3]).await.unwrap();
+                sock.write_all(&[0x05, 0x00]).await.unwrap();
+                fs::write(mock.dir.join("answered"), "").unwrap();
+                sock
+            };
+            let (attempt, _sock) =
+                tokio::join!(run_attempt(&cfg, &logger, &tx, &stop), answer_one_probe);
+
+            match attempt {
+                Attempt::Dropped { reason, was_ready } => {
+                    assert!(reason.contains("ssh exited"), "{reason}");
+                    assert!(!was_ready);
+                }
+                _ => panic!("the attempt did not end with the exit of ssh"),
+            }
+            assert!(!rx.has_changed().unwrap(), "published {:?}", *rx.borrow());
         }
 
         #[tokio::test]

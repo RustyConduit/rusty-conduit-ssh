@@ -112,6 +112,13 @@ mod imp {
     }
 
     fn start_watchdog(expected_parent: libc::pid_t, fd_limit: libc::c_int) -> io::Result<()> {
+        // Taken before the fork: asked afterwards, `getppid` answers 1 (`launchd`) when this
+        // process is already gone, and as root the watchdog would then signal `launchd`.
+        // SAFETY: `getpid` has no preconditions.
+        let ssh = unsafe { libc::getpid() };
+        if ssh <= 1 || expected_parent <= 1 {
+            return Ok(());
+        }
         // SAFETY: `getppid` has no preconditions.
         if unsafe { libc::getppid() } != expected_parent {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
@@ -120,15 +127,14 @@ mod imp {
         // calls and ends in `_exit`.
         match unsafe { libc::fork() } {
             -1 => Err(io::Error::last_os_error()),
-            0 => watchdog(expected_parent, fd_limit),
+            0 => watchdog(expected_parent, ssh, fd_limit),
             _ => Ok(()),
         }
     }
 
-    fn watchdog(parent: libc::pid_t, fd_limit: libc::c_int) -> ! {
+    fn watchdog(parent: libc::pid_t, ssh: libc::pid_t, fd_limit: libc::c_int) -> ! {
         // SAFETY: plain system calls on integers and on locals that outlive each call.
         unsafe {
-            let ssh = libc::getppid();
             // First, because std's exec-status pipe is among these descriptors and `spawn`
             // blocks until every copy of its write end is closed.
             for fd in 3..fd_limit {
@@ -149,6 +155,11 @@ mod imp {
             if kq < 0 || !watch_exit(kq, ssh) {
                 libc::_exit(0);
             }
+            // `ssh` may have exited before it was watched and its PID may be in use again. It
+            // is still our parent only if the watched process is the real one.
+            if libc::getppid() != ssh {
+                libc::_exit(0);
+            }
             if !watch_exit(kq, parent) {
                 if *libc::__error() == libc::ESRCH {
                     stop(kq, ssh);
@@ -157,9 +168,9 @@ mod imp {
             }
             loop {
                 match wait_exit(kq, ptr::null()) {
-                    Some(pid) if pid == parent => stop(kq, ssh),
-                    Some(_) => libc::_exit(0),
-                    None => {}
+                    Wait::Exited(pid) if pid == parent => stop(kq, ssh),
+                    Wait::Exited(_) => libc::_exit(0),
+                    Wait::Interrupted | Wait::Ended => {}
                 }
             }
         }
@@ -178,31 +189,213 @@ mod imp {
         }
     }
 
-    /// The PID that exited, or `None` on timeout or interruption.
-    unsafe fn wait_exit(kq: libc::c_int, timeout: *const libc::timespec) -> Option<libc::pid_t> {
+    enum Wait {
+        /// This process exited.
+        Exited(libc::pid_t),
+        /// A signal handler ran (`EINTR`); the timeout has not passed.
+        Interrupted,
+        /// The timeout passed, or `kevent` failed for good.
+        Ended,
+    }
+
+    /// Waits for the next exit of a watched process; a null `timeout` waits forever.
+    unsafe fn wait_exit(kq: libc::c_int, timeout: *const libc::timespec) -> Wait {
         // SAFETY: an all-zero `kevent` is valid; `kevent` writes at most one event into it.
         unsafe {
             let mut event: libc::kevent = std::mem::zeroed();
             match libc::kevent(kq, ptr::null(), 0, &mut event, 1, timeout) {
-                1 => Some(event.ident as libc::pid_t),
-                _ => None,
+                1 => Wait::Exited(event.ident as libc::pid_t),
+                -1 if *libc::__error() == libc::EINTR => Wait::Interrupted,
+                _ => Wait::Ended,
             }
         }
     }
 
-    /// The parent is gone: stop `ssh` the way `terminate` in `ssh.rs` does, then exit.
+    unsafe fn monotonic_now() -> libc::timespec {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `clock_gettime` is async-signal-safe and writes only `now`.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        now
+    }
+
+    /// The time from `now` to `deadline`, or `None` once it has passed.
+    fn time_left(deadline: &libc::timespec, now: &libc::timespec) -> Option<libc::timespec> {
+        let mut left = libc::timespec {
+            tv_sec: deadline.tv_sec - now.tv_sec,
+            tv_nsec: deadline.tv_nsec - now.tv_nsec,
+        };
+        if left.tv_nsec < 0 {
+            left.tv_sec -= 1;
+            left.tv_nsec += 1_000_000_000;
+        }
+        (left.tv_sec >= 0 && (left.tv_sec, left.tv_nsec) != (0, 0)).then_some(left)
+    }
+
+    /// The parent is gone: stop `ssh` the way `terminate` in `ssh.rs` does, then exit. An
+    /// interrupted wait goes on for the rest of the grace.
     unsafe fn stop(kq: libc::c_int, ssh: libc::pid_t) -> ! {
-        // SAFETY: plain system calls on integers and on a local `timespec`.
+        // SAFETY: plain system calls on integers and on local `timespec`s.
         unsafe {
             libc::kill(ssh, libc::SIGTERM);
-            let grace = libc::timespec {
-                tv_sec: GRACE_SECS,
-                tv_nsec: 0,
-            };
-            if wait_exit(kq, &grace) != Some(ssh) {
-                libc::kill(ssh, libc::SIGKILL);
+            let mut deadline = monotonic_now();
+            deadline.tv_sec += GRACE_SECS;
+            while let Some(left) = time_left(&deadline, &monotonic_now()) {
+                match wait_exit(kq, &left) {
+                    Wait::Exited(pid) if pid == ssh => libc::_exit(0),
+                    Wait::Exited(_) | Wait::Interrupted => {}
+                    Wait::Ended => break,
+                }
             }
+            libc::kill(ssh, libc::SIGKILL);
             libc::_exit(0)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::time::{Duration, Instant};
+
+        /// Runs `body`, which must end in `_exit` and be async-signal-safe, in a fork.
+        fn fork_running(body: impl FnOnce()) -> libc::pid_t {
+            // SAFETY: the forked process runs only `body` and never returns from here.
+            unsafe {
+                match libc::fork() {
+                    0 => {
+                        body();
+                        libc::_exit(99)
+                    }
+                    pid => {
+                        assert!(pid > 0, "fork: {}", io::Error::last_os_error());
+                        pid
+                    }
+                }
+            }
+        }
+
+        /// Waits for `pid` to exit, calling `tick` every 10 ms until it does.
+        fn reap(pid: libc::pid_t, tick: impl Fn()) -> ExitStatus {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let mut status = 0;
+                // SAFETY: `waitpid` writes only `status`; `pid` is our unreaped child.
+                if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
+                    return ExitStatus::from_raw(status);
+                }
+                if Instant::now() > deadline {
+                    // SAFETY: as above.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    panic!("the watchdog did not exit");
+                }
+                tick();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// A stand-in for `ssh` that runs `on_term` on `SIGTERM`; returned once it is ready.
+        fn fake_ssh(on_term: &str) -> Child {
+            let script = format!("trap '{on_term}' TERM; echo ready; while :; do sleep 0.05; done");
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "ready\n");
+            child
+        }
+
+        /// Runs `stop` on `ssh` while a stream of handled signals interrupts its wait.
+        fn stop_while_interrupted(ssh: &Child) {
+            extern "C" fn ignore(_signal: libc::c_int) {}
+            let handler: extern "C" fn(libc::c_int) = ignore;
+            // SAFETY: the handler does nothing. It is set before the fork, so the forked
+            // process has it from the start.
+            unsafe { libc::signal(libc::SIGUSR1, handler as libc::sighandler_t) };
+            let ssh = ssh.id() as libc::pid_t;
+            // SAFETY: async-signal-safe calls on integers; `stop` ends in `_exit`.
+            let watchdog = fork_running(|| unsafe {
+                let kq = libc::kqueue();
+                if kq < 0 || !watch_exit(kq, ssh) {
+                    libc::_exit(98);
+                }
+                stop(kq, ssh)
+            });
+            // SAFETY: `watchdog` is not reaped while `tick` runs.
+            let status = reap(watchdog, || unsafe {
+                libc::kill(watchdog, libc::SIGUSR1);
+            });
+            assert_eq!(status.code(), Some(0));
+        }
+
+        #[test]
+        fn watchdog_is_not_started_for_launchd() {
+            // Without the guard this is `ESRCH`, because our parent is not PID 1.
+            assert!(start_watchdog(1, 3).is_ok());
+            assert!(start_watchdog(0, 3).is_ok());
+        }
+
+        /// The state after `ssh` exited and its PID was reused: the watched process exists but
+        /// is not the watchdog's parent. The parent is gone too, so a watchdog that trusted
+        /// the PID would stop the process at once.
+        #[test]
+        fn watchdog_leaves_a_process_that_is_not_its_parent_alone() {
+            let mut gone = Command::new("/usr/bin/true").spawn().unwrap();
+            gone.wait().unwrap();
+            let parent = gone.id() as libc::pid_t;
+            let mut unrelated = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+            let pid = unrelated.id() as libc::pid_t;
+            // SAFETY: `getdtablesize` has no preconditions.
+            let fd_limit = unsafe { libc::getdtablesize() };
+
+            let status = reap(fork_running(|| watchdog(parent, pid, fd_limit)), || {});
+            std::thread::sleep(Duration::from_millis(200));
+            let unrelated_status = unrelated.try_wait().unwrap();
+            let _ = unrelated.kill();
+            let _ = unrelated.wait();
+
+            assert_eq!(status.code(), Some(0));
+            assert_eq!(unrelated_status, None, "an unrelated process was signalled");
+        }
+
+        #[test]
+        fn interrupted_stop_lets_ssh_finish_within_the_grace() {
+            let mut ssh = fake_ssh("sleep 1; exit 7");
+            stop_while_interrupted(&ssh);
+            let status = ssh.wait().unwrap();
+            assert_eq!(status.code(), Some(7), "ssh was killed early: {status}");
+        }
+
+        #[test]
+        fn interrupted_stop_still_kills_ssh_after_the_grace() {
+            let mut ssh = fake_ssh(":");
+            let start = Instant::now();
+            stop_while_interrupted(&ssh);
+            let elapsed = start.elapsed();
+            let status = ssh.wait().unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+        }
+
+        #[test]
+        fn time_left_borrows_seconds_and_ends_at_the_deadline() {
+            let at = |tv_sec, tv_nsec| libc::timespec { tv_sec, tv_nsec };
+            let left = |now| time_left(&at(10, 100), &now).map(|t| (t.tv_sec, t.tv_nsec));
+            assert_eq!(left(at(7, 50)), Some((3, 50)));
+            assert_eq!(left(at(7, 200)), Some((2, 999_999_900)));
+            assert_eq!(left(at(10, 100)), None);
+            assert_eq!(left(at(10, 101)), None);
+            assert_eq!(left(at(12, 0)), None);
         }
     }
 }
