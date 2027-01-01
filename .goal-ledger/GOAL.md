@@ -26,13 +26,13 @@
 ## Phases
 - [done] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
 - [done] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
-- [todo] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
+- [ongoing] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0003 delegated
+- Current position: phase-0003 executing
 - Next role: executor
-- Next action: execute phase-0003
+- Next action: finish phase-0003
 - Last verified evidence: planner verified phase-0002 diff (63597e8, +2 lines Cargo.lock) and re-ran verify suite (39 unit + 8 ssh_password_file tests, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 

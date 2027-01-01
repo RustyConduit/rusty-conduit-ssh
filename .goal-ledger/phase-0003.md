@@ -1,6 +1,6 @@
 # phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0002
 - Goal: Emit a `SECURITY NOTICE` for non-loopback `--ssh-socks-bind`, close the zero-settle `ssh -D` readiness race window, and bound `FileConfig::load` and `Config::resolve_passphrase` to regular files within size caps with passphrase zeroization.
