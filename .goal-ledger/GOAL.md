@@ -24,15 +24,15 @@
 - Work upstream at start: none
 
 ## Phases
-- [todo] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
+- [ongoing] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
 - [todo] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
 - [todo] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 delegated
+- Current position: phase-0001 executing
 - Next role: executor
-- Next action: execute phase-0001
+- Next action: finish phase-0001
 - Last verified evidence: goal-ledger(approve) committed on goal/20270101-ssh-zero-ux-security
 - Blockers: none
 

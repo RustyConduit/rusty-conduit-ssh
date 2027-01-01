@@ -1,6 +1,6 @@
 # phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: none
 - Goal: Eliminate the macOS `parent_death.rs` root `kill(1)` hazard, PID-reuse race across the fd-close loop, and `EINTR` immediate `SIGKILL`, and guard `pid > 0` in `src/ssh.rs::request_terminate`.
