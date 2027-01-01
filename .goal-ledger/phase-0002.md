@@ -1,6 +1,6 @@
 # phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
 
-- Status: todo
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0001
 - Goal: Prevent remote SSH banners from spoofing `LoginWatch` sentinels or OOMing `stderr`, tighten `askpass` prompt matching against PAM password-change and PIN prompts, bound password file reads, and zeroize password buffers.
@@ -18,7 +18,7 @@
 - Out: `src/parent_death.rs`, `src/config.rs`, `src/reverse.rs`, `DOX.md`, `docs/`
 
 ## Sub-tasks
-1. [todo] Add `zeroize = "1"` and `getrandom = "0.4"` to `Cargo.toml` and update `Cargo.lock` offline (`cargo check --offline`) verifying only those two lines are added under `rusty-conduit-ssh` and `python3 scripts/check-pure-rust-crypto.py` prints `PURE_RUST_CRYPTO_OK` — done when: offline build and crypto check exit 0 with no new crates in `Cargo.lock`.
+1. [ongoing] Add `zeroize = "1"` and `getrandom = "0.4"` to `Cargo.toml` and update `Cargo.lock` offline (`cargo check --offline`) verifying only those two lines are added under `rusty-conduit-ssh` and `python3 scripts/check-pure-rust-crypto.py` prints `PURE_RUST_CRYPTO_OK` — done when: offline build and crypto check exit 0 with no new crates in `Cargo.lock`.
 2. [todo] In `src/askpass.rs` and `src/ssh.rs`, generate a fresh 128-bit CSPRNG hex nonce (`getrandom::fill`) per `ssh` attempt, pass it via env var `RUSTY_CONDUIT_SSH_ASKPASS_NONCE`, include the nonce in the `ANSWERED` and `UNANSWERED` stderr sentinel lines emitted by `askpass`, and have `LoginWatch::start` match ONLY the attempt's exact nonce-prefixed sentinels (treating fixed/un-nonced lines as ordinary untrusted stderr) — done when: a unit/integration test verifies a remote banner emitting the old fixed sentinel string or a wrong nonce does NOT set `PROMPT_UNANSWERED` or `password_sent`, while genuine askpass output still sets them cleanly.
 3. [todo] Cap `LoginWatch` line reads in `src/ssh.rs:820-845` to `MAX_STDERR_LINE = 64 * 1024` bytes per line (reading via bounded buffer/chunks and discarding overflow bytes up to the next `\n` without unbounded allocation; forwarding bounded lines when `forward` is true) — done when: a unit test feeding >256 KiB without newlines followed by a newline and a valid sentinel does not OOM and still processes subsequent lines cleanly.
 4. [todo] Tighten `is_password_prompt` (`src/askpass.rs:136-148`) to also reject `"pin for"`, `"enter pin"`, `"retype"`, and prompts containing both `"new "` and `"password"` (e.g. `"New UNIX password:"`, `"New LDAP password:"`), while preserving all existing valid password prompts (`"user@host's password: "`, `"(user@host) Password: "`, `"Password:"`) — done when: unit tests verify all new rejection cases and all existing acceptance cases pass.
