@@ -4,7 +4,7 @@
 - Goal ID: 20270101-ssh-zero-ux-security
 - Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-ssh` (F-19, F-20, F-18, F-28, F-30) with regression tests and updated DOX contracts.
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
-- Goal status: awaiting-acceptance
+- Goal status: completed
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
 - Last completed phase: phase-0004
 
@@ -30,9 +30,9 @@
 - [done] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: awaiting-acceptance (Gate D passed)
+- Current position: completed
 - Next role: planner
-- Next action: await user acceptance and optional squash choice
+- Next action: none
 - Last verified evidence: Gate D full CI suite passed (fmt, clippy, 229 tests = 153 unit + 76 integration, rustdoc -D warnings, PURE_RUST_CRYPTO_OK)
 - Blockers: none
 
@@ -56,3 +56,4 @@
 - planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
 - phase-0004 done: `DOX.md` matches the hardening of phases 1-3; full verification suite exits 0
 - Gate D planner review passed clean; transitioned to awaiting-acceptance
+- user accepted finished goal; keeping commits and recording final goal-ledger(complete) commit
