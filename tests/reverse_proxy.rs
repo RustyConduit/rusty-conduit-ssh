@@ -15,95 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
-
-use rusty_conduit_ssh::config::Config;
-use rusty_conduit_ssh::run_until;
 
 use common::*;
 
 const CONNECT: u8 = 1;
 const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
-
-fn base_config(mock: &MockSsh, socks: &MockSocks) -> Config {
-    Config {
-        ssh_target: Some("user@tunnel.test".into()),
-        ssh_bin: mock.bin(),
-        ssh_socks_port: socks.addr.port(),
-        http_port: 0,
-        socks_port: 0,
-        reconnect_initial_delay: Duration::from_millis(20),
-        reconnect_max_delay: Duration::from_millis(100),
-        ssh_startup_timeout: WAIT,
-        ..Config::default()
-    }
-}
-
-struct App {
-    mock: MockSsh,
-    socks: MockSocks,
-    stop: CancellationToken,
-    run: JoinHandle<ExitCode>,
-}
-
-impl App {
-    async fn start(mock: MockSsh, socks_up: bool, tweak: impl FnOnce(&mut Config)) -> Self {
-        let socks = MockSocks::start().await;
-        socks.set_up(socks_up);
-        let mut cfg = base_config(&mock, &socks);
-        tweak(&mut cfg);
-        let stop = CancellationToken::new();
-        let run = tokio::spawn(run_until(cfg, quiet_logger(), stop.clone()));
-        mock.wait_for_pids(1).await;
-        Self {
-            mock,
-            socks,
-            stop,
-            run,
-        }
-    }
-
-    /// The `-R` arguments of the most recent `ssh` start.
-    fn specs(&self) -> Vec<String> {
-        self.mock
-            .lines("args")
-            .windows(2)
-            .filter(|w| w[0] == "-R")
-            .map(|w| w[1].clone())
-            .collect()
-    }
-
-    async fn stop(self) {
-        self.stop.cancel();
-        let code = tokio::time::timeout(WAIT * 2, self.run)
-            .await
-            .expect("application did not stop")
-            .unwrap();
-        assert_eq!(code, ExitCode::SUCCESS);
-    }
-}
-
-/// Split `<remote-ip>:<remote-port>:127.0.0.1:<local-port>` and return the remote port and
-/// the local listener address.
-fn parse_spec(spec: &str) -> (u16, SocketAddr) {
-    let (remote, local) = spec
-        .rsplit_once(":127.0.0.1:")
-        .unwrap_or_else(|| panic!("-R target is not local loopback: {spec}"));
-    let remote_port = remote.rsplit_once(':').unwrap().1.parse().unwrap();
-    let local_port: u16 = local.parse().unwrap();
-    assert_ne!(local_port, 0, "{spec}");
-    (remote_port, SocketAddr::from((LOOPBACK, local_port)))
-}
-
-fn listener_for(specs: &[String], remote_port: u16) -> SocketAddr {
-    specs
-        .iter()
-        .map(|s| parse_spec(s))
-        .find(|(port, _)| *port == remote_port)
-        .unwrap_or_else(|| panic!("no -R for remote port {remote_port}: {specs:?}"))
-        .1
-}
 
 async fn assert_http_egress(proxy: SocketAddr, origin: SocketAddr, echo: SocketAddr) {
     let resp = http_get(proxy, &origin.to_string(), "/direct").await;
@@ -123,17 +39,6 @@ async fn assert_socks_egress(proxy: SocketAddr, echo: SocketAddr) {
     let (mut stream, code) = socks4(proxy, CONNECT, LOOPBACK, None, echo.port()).await;
     assert_eq!(code, 0x5A);
     assert_eq!(roundtrip(&mut stream, b"socks4").await, b"socks4");
-}
-
-async fn wait_connectable(addr: SocketAddr) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while TcpStream::connect(addr).await.is_err() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{addr} never opened"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 async fn wait_for_term(mock: &MockSsh) {
@@ -343,10 +248,14 @@ async fn shutdown_drains_forward_then_ssh_then_reverse() {
     let origin = spawn_http_origin().await;
     let echo = spawn_echo().await;
     let forward_port = closed_port().await;
-    let app = App::start(MockSsh::with_term_delay("1"), true, |cfg| {
-        cfg.http_port = forward_port;
-        cfg.reverse_http_port = 8888;
-    })
+    let app = App::start(
+        MockSsh::with_term_delay(Duration::from_secs(1)),
+        true,
+        |cfg| {
+            cfg.http_port = forward_port;
+            cfg.reverse_http_port = 8888;
+        },
+    )
     .await;
     let forward = SocketAddr::from((LOOPBACK, forward_port));
     wait_connectable(forward).await;
@@ -355,10 +264,7 @@ async fn shutdown_drains_forward_then_ssh_then_reverse() {
     assert_eq!(status, 200);
 
     let App {
-        mock,
-        stop,
-        run,
-        socks: _socks,
+        mock, stop, run, ..
     } = app;
     stop.cancel();
     wait_for_term(&mock).await;

@@ -4,7 +4,7 @@ This guide covers running `rusty-conduit-ssh` in a container with `docker run` a
 
 - Back to [README](../README.md) · [Basic User Guide](USER-GUIDE-BASIC.md) · [Advanced User Guide](USER-GUIDE-ADVANCED.md) · [Performance, Footprint & Sizing](PERFORMANCE-AND-SIZING.md)
 
-The examples were tested with Docker Engine 29.9 and Docker Compose 5.7 on Docker Desktop (Linux arm64), against an OpenSSH 10.2 server in a container. The file-ownership notes for Linux hosts were checked with files owned by another UID.
+The examples were tested with `rusty-conduit-ssh` 2.7, before the built-in SSH client and client authentication were added, on Docker Engine 29.9 and Docker Compose 5.7 on Docker Desktop (Linux arm64), against an OpenSSH 10.2 server in a container. The file-ownership notes for Linux hosts were checked with files owned by another UID.
 
 ---
 
@@ -31,7 +31,7 @@ docker build -t rusty-conduit-ssh .
 
 ## 2. Give the container its SSH files
 
-A container has nobody to answer a password or 2FA prompt, and no access to your agent by default. Give it a directory with a dedicated key, the server's host key, and an SSH `config`, mounted read-only at `/ssh`:
+A container has nobody to answer a password or 2FA prompt, and no access to your agent by default. Give it a directory with a dedicated key, the server's host key, and an SSH `config`, mounted read-only at `/ssh`. With the `config`, the proxy uses the image's OpenSSH client; the built-in client needs [only the other two files](#without-an-ssh-config):
 
 ```sh
 mkdir -p ssh && chmod 700 ssh
@@ -55,9 +55,19 @@ Add `ssh/id_ed25519.pub` to `~/.ssh/authorized_keys` for that user on the SSH se
 - **`BatchMode yes`** makes `ssh` fail fast instead of waiting for a prompt, and **`UpdateHostKeys no`** stops it trying to add more host keys to the read-only `known_hosts`.
 - **`StrictHostKeyChecking=accept-new`** connects without a `known_hosts` entry, but a read-only mount cannot save the key, so every restart trusts whatever key the server presents. Prefer the scanned and checked `known_hosts`.
 
+### Without an SSH `config`
+
+The built-in SSH client needs only the key and `known_hosts`, and opens no tunnel port in the container. Replace `my-bastion -F /ssh/config` in any example with:
+
+```sh
+deploy@bastion.example.com -i /ssh/id_ed25519 --ssh-known-hosts /ssh/known_hosts
+```
+
+See [SSH clients and authentication](USER-GUIDE-ADVANCED.md#3-ssh-clients-and-authentication) for the differences.
+
 ### Password instead of a key
 
-If the server only accepts a password, put it in `ssh/password`, leave out `IdentityFile`, and add `--ssh-password-file /ssh/password` to the command. The server must still be in `known_hosts`. A refused password stops the container, and `restart: unless-stopped` would start it again and repeat the failed login, so use `on-failure:3` instead. Jump hosts take a password file each, with `--ssh-jump-password-file`. For Compose, see [section 9.3](#93-password-login). More in [Password login without a terminal](USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
+If the server only accepts a password, put it in `ssh/password`, leave out `IdentityFile`, and add `--ssh-password-file /ssh/password` to the command. The server must still be in `known_hosts`. If the log asks for it, add `--ssh-allow-kbd-interactive` too. A refused password stops the container, and `restart: unless-stopped` would start it again and repeat the failed login, so use `on-failure:3` instead. Jump hosts take a password file each, with `--ssh-jump-password-file`. For Compose, see [section 9.3](#93-password-login). More in [Password login without a terminal](USER-GUIDE-ADVANCED.md#password-login-without-a-terminal).
 
 ### File ownership
 
@@ -98,7 +108,7 @@ docker run -d --name rusty-conduit-ssh --restart unless-stopped \
 ```
 
 - **The listeners open once the tunnel is ready.** Watch for `SSH tunnel ready` in `docker logs rusty-conduit-ssh`. If the server restarts or the link drops, the tunnel reconnects with backoff while the listeners stay open.
-- **Publish on `127.0.0.1`.** Inside the container the proxy listens on `0.0.0.0`, so the `SECURITY NOTICE` at startup is expected. What decides who can reach it is the host side of `-p`: `-p 3128:3128` without an address exposes the proxy to your network, and there is **no proxy authentication**.
+- **Publish on `127.0.0.1`.** Inside the container the proxy listens on `0.0.0.0`, so the `SECURITY NOTICE` at startup is expected. What decides who can reach it is the host side of `-p`: `-p 3128:3128` without an address exposes the proxy to your network, and **proxy authentication is off by default** ([Inbound authentication](USER-GUIDE-ADVANCED.md#inbound-authentication)).
 - **Flags and environment variables** work as usual: put flags after the image name, or pass `-e RUSTY_CONDUIT_SSH_*` variables. Other `ssh` options can go in `/ssh/config` or after `--`.
 - **On a Linux host**, add `--user "$(id -u):$(id -g)"` so the container can read your files ([section 2](#file-ownership)).
 - **Memory:** the image sets `MALLOC_ARENA_MAX=2`, which keeps memory low on hosts with many CPUs. Leave it in place unless you measure otherwise; see [Performance, Footprint & Sizing](PERFORMANCE-AND-SIZING.md#memory-on-many-core-linux-malloc_arena_max).
@@ -120,13 +130,13 @@ docker run -d --name rusty-conduit-ssh \
   ghcr.io/rustyconduit/rusty-conduit-ssh:2 --config /etc/rusty-conduit-ssh/config.toml
 ```
 
-Check it before starting, with the same mounts and user as the proxy. `validate` reads the SSH files and runs `ssh -G`, but never connects:
+Check it before starting, with the same mounts and user as the proxy. `validate` reads the SSH files but never connects. `--check-ssh` also has `ssh -G` check the SSH `config`, which runs any `Match exec` command in it, so use it only with your own files:
 
 ```sh
 docker run --rm \
   -v "$PWD/ssh:/ssh:ro" \
   -v "$PWD/conf:/etc/rusty-conduit-ssh:ro" \
-  ghcr.io/rustyconduit/rusty-conduit-ssh:2 validate --config /etc/rusty-conduit-ssh/config.toml
+  ghcr.io/rustyconduit/rusty-conduit-ssh:2 validate --check-ssh --config /etc/rusty-conduit-ssh/config.toml
 # config OK: /etc/rusty-conduit-ssh/config.toml target=my-bastion
 ```
 
@@ -145,6 +155,7 @@ docker run -d --name rusty-conduit-ssh \
   my-bastion -F /ssh/config --block-list /etc/rusty-conduit-ssh/lists/pro.txt
 ```
 
+- **The list must be there first.** The proxy refuses to start while a list file is missing. If a scheduled job or another container downloads the lists after the proxy starts, add `--allow-missing-block-list`.
 - **Do not mount a single list file.** An update replaces the file by renaming a new one over it, and a single-file mount stays on the old file, so the container would never see the update.
 - **With a mounted configuration directory** (`conf` above), put the lists in `conf/lists` instead of adding a second mount, and set `block_lists = ["/etc/rusty-conduit-ssh/lists/pro.txt"]` in `config.toml`.
 - **Updates** need no restart: changed files are picked up within 60 seconds. The proxy never downloads lists itself; for a scheduled update, see the [blocklist guide](https://github.com/RustyConduit/rusty-conduit-series/blob/main/docs/BLOCKLISTS.md).
@@ -156,7 +167,7 @@ docker run -d --name rusty-conduit-ssh \
 The reverse proxy (`--reverse-http-port`, `--reverse-socks-port`) works the same in a container: the port opens on the SSH target, and its traffic egresses **from the container**. So:
 
 - Reverse destinations resolve through the container's DNS and reach what the container's network can reach.
-- `127.0.0.1` in `--reverse-block` or `--reverse-allow` means the container's loopback, not the Docker host's. Keep blocking `127.0.0.0/8` and your LAN ranges if the container can reach them.
+- `127.0.0.1` in `--reverse-block` or `--reverse-allow` means the container's loopback, not the Docker host's. `--reverse-block-private` blocks both the container's loopback and your LAN.
 - Nothing extra is published: the reverse proxy's ports are on the SSH target, not on the Docker host.
 
 ---
@@ -229,7 +240,7 @@ docker run -d --name rusty-conduit-ssh \
 
 The listeners open only after the first tunnel is ready, so the check turns healthy once the SSH login has worked. Later drops do not close the listeners, so the check stays healthy while the tunnel reconnects; watch the logs for `SSH tunnel down` to alert on that. The start period covers `--ssh-startup-timeout` (default `30s`).
 
-**Hardening.** The proxy writes nothing except the log files you configure, and needs no Linux capabilities. `--read-only --cap-drop ALL --security-opt no-new-privileges:true` were tested with every example in this guide. Keep the published ports on `127.0.0.1`, or behind a firewall, until proxy authentication exists.
+**Hardening.** The proxy writes nothing except the log files you configure and, for an OpenSSH password login, a short-lived private file in `/tmp`, or in `/dev/shm` if `/tmp` is read-only. It needs no Linux capabilities. `--read-only --cap-drop ALL --security-opt no-new-privileges:true` were tested with version 2.7. Keep the published ports on `127.0.0.1`, or behind a firewall. If other machines need the proxy, also require a password: mount it as a file and set `--auth-user` and `--auth-password-file`.
 
 ---
 
@@ -271,7 +282,7 @@ services:
 Check the target and flags with the same mounts before starting:
 
 ```sh
-docker compose run --rm --no-deps rusty-conduit-ssh -F /ssh/config validate my-bastion
+docker compose run --rm --no-deps rusty-conduit-ssh -F /ssh/config validate my-bastion --check-ssh
 ```
 
 ### 9.2 Settings in a config file
@@ -289,7 +300,7 @@ config = "/ssh/config"
 [reverse]
 http_port = 8888
 socks_port = 8888
-block = ["127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+block_private = true
 ```
 
 ```yaml
@@ -376,10 +387,11 @@ The `app` request fails if it starts before the tunnel is ready; in real service
 | `Can't open user config file /ssh/config: Permission denied` | The container's UID cannot read the files (a Linux host keeps their owner) | Run as your own UID with `--user "$(id -u):$(id -g)"`, or `sudo chown -R 10001:10001 ssh` ([section 2](#file-ownership)) |
 | `ssh: Could not resolve hostname my-bastion: Name or service not known` | `ssh` did not read the config that defines the alias, for example because `-F /ssh/config` is missing | Pass `-F /ssh/config` (or set `ssh.config`) |
 | `Load key ".../id_ed25519": Permission denied` followed by `Permission denied (publickey)` | The key file is not readable by the container's UID | Same fix as above; keep the key at mode `600` |
-| `Host key verification failed.` | No matching entry in `known_hosts` | Add the server's key with `ssh-keyscan`, then check its fingerprint |
+| `Host key verification failed.`, or `the host key of ... is not in ...` | No matching entry in `known_hosts` | Add the server's key with `ssh-keyscan`, then check its fingerprint |
 | `hostfile_replace_entries failed ...: Read-only file system` | `ssh` tried to record extra host keys in the read-only mount | Harmless; add `UpdateHostKeys no` to the `config` |
 | `Error connecting to agent: Permission denied` | The Docker Desktop agent socket is root-owned, mode `660` | Add `--group-add 0` ([section 2](#2-give-the-container-its-ssh-files)) |
+| `FATAL config invalid: --block-list: blocklist ...: cannot read ...` at startup | A `--block-list` file is not in the mounted directory yet | Download the list before the start, or add `--allow-missing-block-list` |
 | `SSH tunnel down: ... reconnecting` after startup | The SSH server or the link went away | Nothing; the tunnel reconnects with backoff and the listeners stay open |
 | `FATAL MITM setup failed: failed to read MITM CA file ...: Permission denied` | The CA key is not readable by the container's UID | Run as your own UID, or `sudo chown 10001` the key on the host |
-| Clients on other machines cannot connect | The ports are published on `127.0.0.1` | Publish on a LAN address or `0.0.0.0` only behind a firewall: there is no proxy authentication |
+| Clients on other machines cannot connect | The ports are published on `127.0.0.1` | Publish on a LAN address or `0.0.0.0` only behind a firewall and with `--auth-user` set |
 | Memory is much higher than the sizing guide says | `MALLOC_ARENA_MAX` was overridden or unset, so glibc allocates a memory arena per worker thread | Keep the image default, `MALLOC_ARENA_MAX=2` ([section 8](#8-resource-limits-health-checks-and-hardening)) |

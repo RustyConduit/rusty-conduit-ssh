@@ -113,10 +113,15 @@ fn validate_checks_the_ssh_program_unless_settings_only() {
 
 #[test]
 fn validate_checks_the_identity_file() {
+    let args = ["-i", "/nonexistent/id_ed25519", "validate", "example.test"];
+    let (code, _, err) = run(&args);
+    assert_eq!(code, Some(1));
+    let expected = "config invalid: --ssh-identity: cannot read SSH key /nonexistent/id_ed25519";
+    assert!(err.starts_with(expected), "{err}");
     if !ssh_on_path() {
         return;
     }
-    let (code, _, err) = run(&["-i", "/nonexistent/id_ed25519", "validate", "example.test"]);
+    let (code, _, err) = run(&[&["--ssh-backend", "openssh"], &args[..]].concat());
     assert_eq!(code, Some(1));
     assert!(
         err.starts_with("config invalid: cannot read --ssh-identity /nonexistent/id_ed25519"),
@@ -125,12 +130,12 @@ fn validate_checks_the_identity_file() {
 }
 
 #[test]
-fn validate_runs_ssh_g_on_the_ssh_config() {
+fn check_ssh_runs_ssh_g_on_the_ssh_config() {
     if !ssh_on_path() {
         return;
     }
     let bad = TempFile::new("bad-ssh-config", "Host x\n    Bogus yes\n");
-    let (code, _, err) = run(&["-F", bad.path(), "validate", "x"]);
+    let (code, _, err) = run(&["-F", bad.path(), "validate", "x", "--check-ssh"]);
     assert_eq!(code, Some(1));
     assert!(
         err.starts_with("config invalid: `ssh -G` rejected the SSH configuration:"),
@@ -139,9 +144,99 @@ fn validate_runs_ssh_g_on_the_ssh_config() {
     assert!(err.to_lowercase().contains("bogus"), "{err}");
 
     let good = TempFile::new("good-ssh-config", "Host x\n    HostName example.test\n");
-    let (code, out, err) = run(&["-F", good.path(), "validate", "x"]);
+    let (code, out, err) = run(&["-F", good.path(), "validate", "x", "--check-ssh"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(out.starts_with("config OK: none target=x"), "{out}");
+    assert!(!out.contains("StrictHostKeyChecking"), "{out}");
+    assert!(!out.contains("ssh was not run"), "{out}");
+}
+
+/// With the real `ssh`, which has its own way to print the value.
+#[test]
+fn check_ssh_warns_when_host_keys_are_not_checked() {
+    if !ssh_on_path() {
+        return;
+    }
+    for (value, warns) in [("no", true), ("off", true), ("accept-new", false)] {
+        let text = format!("Host x\n    StrictHostKeyChecking {value}\n");
+        let config = TempFile::new("host-key", &text);
+        let (code, out, err) = run(&["-F", config.path(), "validate", "x", "--check-ssh"]);
+        assert_eq!(code, Some(0), "{err}");
+        let warning = "WARN: the SSH configuration sets StrictHostKeyChecking to no for the SSH";
+        assert_eq!(out.contains(warning), warns, "{value}: {out}");
+    }
+}
+
+#[test]
+fn check_ssh_and_settings_only_exclude_each_other() {
+    let (code, _, err) = run(&["validate", "x", "--settings-only", "--check-ssh"]);
+    assert_eq!(code, Some(2), "{err}");
+}
+
+#[test]
+fn check_ssh_has_no_effect_on_the_built_in_client() {
+    let (code, out, err) = run(&["validate", "example.test", "--check-ssh"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("NOTICE: --check-ssh has no effect"), "{out}");
+    let (_, out, _) = run(&["validate", "example.test"]);
+    assert!(!out.contains("--check-ssh"), "{out}");
+}
+
+/// A configuration from someone else can be checked without running what it names.
+#[cfg(unix)]
+#[test]
+fn validate_runs_no_program_without_check_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ran = TempFile::new("ran", "");
+    let password = TempFile::new("password", "pw\n");
+    let probe = TempFile::new(
+        "probe",
+        &format!("#!/bin/sh\necho \"$1\" >> '{}'\n", ran.path()),
+    );
+    fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let config = TempFile::new(
+        "probe-config",
+        &format!(
+            "[ssh]\nbin = \"{}\"\npassword_file = \"{}\"\n",
+            probe.path(),
+            password.path()
+        ),
+    );
+    let args = ["validate", "example.test", "--config", config.path()];
+    for extra in [&[][..], &["--settings-only"]] {
+        let (code, out, err) = run(&[&args[..], extra].concat());
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(fs::read_to_string(ran.path()).unwrap(), "", "{extra:?}");
+        let notice = "NOTICE: ssh was not run";
+        assert_eq!(out.contains(notice), extra.is_empty(), "{out}");
+    }
+    // The same program does run with the option.
+    let (code, _, err) = run(&[&args[..], &["--check-ssh"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    let ran = fs::read_to_string(ran.path()).unwrap();
+    assert_eq!(ran, "-G\n-V\n");
+}
+
+/// `Match exec` in the SSH config is a way to run a command, too.
+#[cfg(unix)]
+#[test]
+fn validate_runs_no_match_exec_without_check_ssh() {
+    if !ssh_on_path() {
+        return;
+    }
+    let ran = TempFile::new("match-ran", "");
+    let config = TempFile::new(
+        "match-exec",
+        &format!("Match exec \"echo x >> {}\"\n    Port 22\n", ran.path()),
+    );
+    let args = ["-F", config.path(), "validate", "example.test"];
+    let (code, _, err) = run(&args);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fs::read_to_string(ran.path()).unwrap(), "");
+    let (code, _, err) = run(&[&args[..], &["--check-ssh"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert_ne!(fs::read_to_string(ran.path()).unwrap(), "");
 }
 
 #[test]
@@ -222,4 +317,113 @@ fn validate_checks_the_block_list_files_unless_settings_only() {
     let (code, out, err) = run(&["--block-list", good.path(), "validate", "example.test"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(out.starts_with("config OK:"), "{out}");
+}
+
+#[test]
+fn validate_warns_about_allowed_missing_block_lists() {
+    let missing = "/nonexistent/list.txt";
+    let args = [
+        "--block-list",
+        missing,
+        "--allow-missing-block-list",
+        "validate",
+        "example.test",
+    ];
+    let (code, out, err) = run(&args);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains(&format!(
+            "WARN: blocklist list.txt: cannot read {missing}: "
+        )),
+        "{out}"
+    );
+    let (code, out, err) = run(&[&args[..], &["--settings-only"]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!out.contains("WARN"), "{out}");
+}
+
+#[test]
+fn validate_resolves_the_inbound_password_unless_settings_only() {
+    let config = TempFile::new(
+        "auth",
+        "[auth]\nusername = \"alice\"\npassword_file = \"/nonexistent/pw\"\n",
+    );
+    let (code, _, err) = run(&["validate", "example.test", "--config", config.path()]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.starts_with(
+            "config invalid: inbound authentication: cannot read the password: \
+             password file /nonexistent/pw: "
+        ),
+        "{err}"
+    );
+    let (code, _, err) = run(&[
+        "validate",
+        "example.test",
+        "--config",
+        config.path(),
+        "--settings-only",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // Half a configuration is wrong in the settings themselves.
+    let (code, _, err) = run(&[
+        "--auth-user",
+        "alice",
+        "validate",
+        "example.test",
+        "--settings-only",
+    ]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("username but no password"), "{err}");
+}
+
+#[test]
+fn validate_warns_about_inline_secrets_without_showing_them() {
+    let config = TempFile::new(
+        "inline",
+        "[auth]\nusername = \"alice\"\npassword = \"canary-secret\"\n",
+    );
+    let (code, out, err) = run(&[
+        "validate",
+        "example.test",
+        "--config",
+        config.path(),
+        "--settings-only",
+    ]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("WARN: auth.password is set in clear text in the config file"),
+        "{out}"
+    );
+    assert!(!out.contains("canary-secret"), "{out}");
+    let world = "is accessible to other users";
+    assert!(!out.contains(world), "no file is looked at: {out}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (mode, warns) in [(0o644, true), (0o600, false)] {
+            fs::set_permissions(config.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let (code, out, err) = run(&["validate", "example.test", "--config", config.path()]);
+            assert_eq!(code, Some(0), "{err}");
+            let warning = format!("WARN: --config {} {world}", config.path());
+            assert_eq!(out.contains(&warning), warns, "{mode:o}: {out}");
+        }
+    }
+}
+
+#[test]
+fn validate_checks_the_reverse_block_list_files() {
+    let missing = "/nonexistent/reverse.txt";
+    let args = ["--reverse-block-list", missing, "validate", "example.test"];
+    let (code, _, err) = run(&args);
+    assert_eq!(code, Some(1));
+    assert!(err.contains(&format!("cannot read {missing}: ")), "{err}");
+    let (code, out, err) = run(&[&["--allow-missing-block-list"], &args[..]].concat());
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("WARN: blocklist reverse.txt: cannot read"),
+        "{out}"
+    );
 }

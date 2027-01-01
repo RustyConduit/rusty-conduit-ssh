@@ -1,6 +1,6 @@
 # Performance, Footprint & Sizing Guide
 
-This guide documents `rusty-conduit-ssh`'s memory, CPU, file-descriptor, and listen-backlog characteristics, including the `ssh` process it supervises, along with sizing rules of thumb and how its resource caps behave under load.
+This guide documents `rusty-conduit-ssh`'s memory, CPU, file-descriptor, and listen-backlog characteristics, including the OpenSSH process it can supervise, along with sizing rules of thumb and how its resource caps behave under load.
 
 - Back to [README](../README.md) · [Basic User Guide](USER-GUIDE-BASIC.md) · [Advanced User Guide](USER-GUIDE-ADVANCED.md) · [Docker Guide](DOCKER-GUIDE.md)
 
@@ -22,7 +22,7 @@ This guide documents `rusty-conduit-ssh`'s memory, CPU, file-descriptor, and lis
 
 ## 2. Memory & CPU Footprint
 
-Two processes run: `rusty-conduit-ssh` itself and the OpenSSH `ssh` client it supervises. The **measured** figures come from the release container image (Linux arm64) with 1,000 idle `CONNECT` tunnels through an SSH server, after 1 KiB of traffic each (process RSS; kernel socket buffers excluded), with `MALLOC_ARENA_MAX=2` set ([see below](#memory-on-many-core-linux-malloc_arena_max)). **Estimated** figures were not benchmarked directly; validate them under your own traffic profile.
+With `--ssh-backend openssh`, two processes run: `rusty-conduit-ssh` itself and the `ssh` client it supervises. **The figures below are for that setup.** With the built-in SSH client, there is no `ssh` process; `rusty-conduit-ssh` does the encryption and holds the channels itself. That has not been measured yet. The **measured** figures come from the release container image (Linux arm64) with 1,000 idle `CONNECT` tunnels through an SSH server, after 1 KiB of traffic each (process RSS; kernel socket buffers excluded), with `MALLOC_ARENA_MAX=2` set ([see below](#memory-on-many-core-linux-malloc_arena_max)). **Estimated** figures were not benchmarked directly; validate them under your own traffic profile.
 
 | Workload / Component | RAM | CPU | Basis |
 | :--- | :--- | :--- | :--- |
@@ -34,13 +34,13 @@ Two processes run: `rusty-conduit-ssh` itself and the OpenSSH `ssh` client it su
 | HTTPS MITM tunnel | ~50–150 KB / tunnel | Moderate–High (**2× TLS** via `ring` assembly AES-GCM/ChaCha20 + HTTP/1.1 or HTTP/2 framing) | Estimated |
 | Cached MITM leaf certificate | ~3–5 KB / host (~30–50 MB at default `10240` cap, per direction) | ~0.2–0.5 ms per cache miss (ECDSA P-256 via `rcgen`, offloaded to blocking pool with single-flight dedup) | Estimated |
 
-- **One SSH connection carries every forward tunnel.** Forward throughput is bounded by that single TCP connection and by the `ssh` process, which encrypts all of it on one CPU core. Many clients share it fairly, but one lossy link slows all of them.
+- **One SSH connection carries every forward tunnel.** Forward throughput is bounded by that single TCP connection and by its encryption, which uses one CPU core at a time. Many clients share it fairly, but one lossy link slows all of them.
 - The Tokio async runtime spawns one worker thread per CPU core.
 - Throughput is typically network-bound for opaque tunnels and plain HTTP, and CPU-bound (double TLS) in MITM mode.
 
 ### Blocklist memory
 
-Blocklist files (`--block-list`) are held in one compact table for the forward proxy. In the engine's benchmark, 10 HaGeZi lists plus the Steven Black and AdGuard lists came to 2,055,437 different names in 24.7 MB, at about 0.1 microseconds per lookup. A name that is on several lists is stored once.
+Blocklist files (`--block-list`) are held in one compact table for each proxy, forward and reverse. In the engine's benchmark, 10 HaGeZi lists plus the Steven Black and AdGuard lists came to 2,055,437 different names in 24.7 MB, at about 0.1 microseconds per lookup. A name that is on several lists is stored once.
 
 ### Memory on many-core Linux (`MALLOC_ARENA_MAX`)
 
@@ -58,7 +58,7 @@ On Linux, the binary caps glibc at two arenas itself when `MALLOC_ARENA_MAX` is 
 
 ## 3. File Descriptors (`ulimit -n`)
 
-Every concurrent proxied connection uses **2 file descriptors** in `rusty-conduit-ssh`: the client socket, and either the connection to the local `ssh -D` port (forward) or the direct connection to the destination (reverse). `ssh` holds about one more per open channel.
+Every concurrent proxied connection uses **2 file descriptors** in `rusty-conduit-ssh`: the client socket, and either the connection to the local `ssh -D` port (forward, with OpenSSH) or to the destination (reverse). `ssh` holds about one more per open channel. With the built-in SSH client, a forward connection needs only the client socket, so this is an upper bound.
 
 Size your process file-descriptor limit using:
 
@@ -76,10 +76,10 @@ Many Linux shells default to `1024` (~480 concurrent connections), so if the har
 
 ```sh
 # Option A: raise FD limit to match default cap
-ulimit -n 8256 && rusty-conduit-ssh my-bastion
+ulimit -n 8256 && rusty-conduit-ssh deploy@bastion.example.com
 
 # Option B: stay comfortably inside a 1024 FD limit
-rusty-conduit-ssh my-bastion --max-connections 480
+rusty-conduit-ssh deploy@bastion.example.com --max-connections 480
 ```
 
 Under `systemd`, set `LimitNOFILE=8256` (or higher) in your service unit.
@@ -123,7 +123,7 @@ Assuming a typical active browser holds roughly **10 concurrent TCP connections*
 | Default | `4096` | `8256` | ~250 MB | 100–400 |
 
 - Add the reverse proxy's connections to the count when it is enabled; it has its own cap, `--reverse-max-connections`.
-- At the larger sizes, the single SSH connection and the one CPU core `ssh` uses are usually the limit before memory is. Measure throughput over your actual link.
+- At the larger sizes, the single SSH connection and the one CPU core that encrypts it are usually the limit before memory is. Measure throughput over your actual link.
 - MITM adds TLS work on your machine and the cached certificates (per direction); budget the MITM figures from [section 2](#2-memory--cpu-footprint).
 - On many-core Linux with glibc defaults, budget more for `rusty-conduit-ssh`, or set `MALLOC_ARENA_MAX=2`.
 

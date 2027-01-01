@@ -25,15 +25,20 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
-use crate::filter::{FilterRule, HostFilter};
+use crate::filter::{private_network_rules, FilterRule, HostFilter};
 use crate::http::ErrorPageTemplate;
 use crate::logging::{LogFormat, LogLevel};
 use crate::mitm::{MitmOptions, UpstreamTlsVerification};
 use crate::net::KeepaliveSettings;
 use crate::server::ServerOptions;
 use rusty_conduit_engine::blocklist::{BlocklistError, MAX_LISTS};
+use rusty_conduit_engine::cli_support::blocklists::BlocklistFiles;
 use rusty_conduit_engine::cli_support::file::{
-    merge_logging, merge_mitm, FileValueError, LoggingCliValues, MitmCliValues,
+    merge_auth, merge_logging, merge_mitm, AuthCliValues, AuthConfigError, AuthSettings,
+    FileValueError, LoggingCliValues, MitmCliValues,
+};
+use rusty_conduit_engine::cli_support::secrets::{
+    check_secret_file_permissions, inline_secret_warning,
 };
 
 /// The largest `--config` file that is read.
@@ -77,6 +82,57 @@ pub const DEFAULT_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 pub const DEFAULT_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
 /// Default time allowed for the tunnel to become ready.
 pub const DEFAULT_SSH_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Which SSH client runs the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SshBackend {
+    /// The built-in client, unless an option that only OpenSSH has is set.
+    #[default]
+    Auto,
+    /// The built-in client ([`crate::russh_tunnel`]), which opens no local tunnel port.
+    Russh,
+    /// The system `ssh` program ([`crate::ssh`]).
+    Openssh,
+}
+
+impl SshBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Russh => "russh",
+            Self::Openssh => "openssh",
+        }
+    }
+}
+
+impl fmt::Display for SshBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SshBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "russh" => Ok(Self::Russh),
+            "openssh" => Ok(Self::Openssh),
+            _ => Err(format!(
+                "invalid SSH backend {s:?} (expected auto, russh, or openssh)"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SshBackend {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(de::Error::custom)
+    }
+}
 
 /// IP family used by the `ssh` client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -226,22 +282,42 @@ pub enum ConfigError {
     InvalidMitmBypassHost { rule: String, message: String },
     #[error("--block-list: {0}")]
     BlockLists(BlocklistError),
+    #[error("--reverse-block-list: {0}")]
+    ReverseBlockLists(BlocklistError),
+    #[error(transparent)]
+    Auth(#[from] AuthConfigError),
+    #[error(
+        "--ssh-backend russh cannot be combined with {}, which only OpenSSH has; use --ssh-backend \
+         openssh or auto",
+        .0.join(", ")
+    )]
+    OpensshOnlyOptions(Vec<&'static str>),
+    #[error(
+        "--ssh-known-hosts applies only to the built-in SSH client, but this configuration uses \
+         OpenSSH ({0}); set UserKnownHostsFile in the SSH config instead"
+    )]
+    KnownHostsNeedsRussh(String),
 }
 
 /// Subcommands. Without one, the proxy runs.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
     /// Validate the configuration (flags, environment, and --config file), the files it names
-    /// (MITM CA, log paths, SSH key and config), and `ssh -G` for the target, then exit 0/1.
-    /// Never connects to the SSH server
+    /// (MITM CA, blocklists, log paths, SSH key, password, and known_hosts files), then exit 0/1.
+    /// Never connects to the SSH server, and runs no program unless --check-ssh is given
     Validate {
         /// SSH destination to validate with (same as the positional TARGET)
         #[arg(value_name = "TARGET")]
         target: Option<String>,
-        /// Check the settings only; skip the files they name and `ssh -G` (for checking a
-        /// config away from the host it runs on)
+        /// Check the settings only; skip the files they name (for checking a config away from the
+        /// host it runs on)
         #[arg(long)]
         settings_only: bool,
+        /// With OpenSSH, also run `ssh -V` and `ssh -G` for the target. This runs the --ssh-bin
+        /// program and any `Match exec` command in the SSH config, so use it only with a
+        /// configuration you trust
+        #[arg(long, conflicts_with = "settings_only")]
+        check_ssh: bool,
     },
 }
 
@@ -258,8 +334,8 @@ rusty_conduit_engine::shared_cli_flags!(env_prefix = "RUSTY_CONDUIT_SSH_", rever
 #[command(
     name = "rusty-conduit-ssh",
     version = app_version(),
-    about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting ssh -D tunnel, with optional HTTPS MITM inspection",
-    long_about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting ssh -D tunnel, with optional HTTPS MITM inspection.\n\n\
+    about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting SSH tunnel, with optional HTTPS MITM inspection",
+    long_about = "Lightweight HTTP/HTTPS and SOCKS4/4a/5 proxy that sends all upstream traffic and DNS through an auto-reconnecting SSH tunnel, with optional HTTPS MITM inspection.\n\n\
                   Precedence: CLI flags > RUSTY_CONDUIT_SSH_* environment variables > --config TOML file > defaults.",
     after_help = concat!(
         "Website: ",
@@ -291,7 +367,21 @@ pub struct CliArgs {
     pub listen: SharedListenFlags,
 
     #[command(flatten)]
+    pub auth: SharedAuthFlags,
+
+    #[command(flatten)]
     pub connection: SharedConnectionFlags,
+
+    /// Start even when a --block-list file is missing or unusable; it blocks nothing until it can
+    /// be read. Until every file has loaded, --allow stays an allowlist. Also applies to
+    /// --reverse-block-list and --reverse-allow
+    #[arg(
+        long,
+        env = "RUSTY_CONDUIT_SSH_ALLOW_MISSING_BLOCK_LIST",
+        action = ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub allow_missing_block_list: bool,
 
     /// Remote bind IP on the SSH target for the reverse proxy (ssh -R) [default: 127.0.0.1]
     #[arg(long, value_name = "IP", env = "RUSTY_CONDUIT_SSH_REVERSE_BIND")]
@@ -337,8 +427,39 @@ pub struct CliArgs {
     )]
     pub reverse_block: Vec<FilterRule>,
 
+    /// Blocklist file for the reverse proxy: domain list, hosts file, or AdGuard DNS filter; repeatable or comma-separated.
+    /// Re-read when it changes. Use --reverse-allow for exceptions.
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_delimiter = ',',
+        env = "RUSTY_CONDUIT_SSH_REVERSE_BLOCK_LIST"
+    )]
+    pub reverse_block_list: Vec<PathBuf>,
+
+    /// Block private, loopback, link-local, and CGNAT networks for the reverse proxy.
+    /// Same as adding them to --reverse-block, so --reverse-allow then only lists exceptions.
+    #[arg(
+        long,
+        env = "RUSTY_CONDUIT_SSH_REVERSE_BLOCK_PRIVATE",
+        action = ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub reverse_block_private: bool,
+
     #[command(flatten)]
     pub mitm_log: SharedMitmLogFlags,
+
+    /// SSH client: russh (built in, opens no local tunnel port), openssh (the system ssh program), or
+    /// auto, which is russh unless --ssh-bin, --ssh-config, --ssh-socks-bind, --ssh-socks-port, or extra
+    /// SSH arguments are set [default: auto]
+    #[arg(long, value_name = "BACKEND", env = "RUSTY_CONDUIT_SSH_SSH_BACKEND")]
+    pub ssh_backend: Option<SshBackend>,
+
+    /// known_hosts file with the accepted SSH host keys, for the built-in client [default:
+    /// ~/.ssh/known_hosts and /etc/ssh/ssh_known_hosts]
+    #[arg(long, value_name = "PATH", env = "RUSTY_CONDUIT_SSH_SSH_KNOWN_HOSTS")]
+    pub ssh_known_hosts: Option<PathBuf>,
 
     /// Path or name of the ssh executable [default: ssh]
     #[arg(long, value_name = "PATH", env = "RUSTY_CONDUIT_SSH_SSH_BIN")]
@@ -386,6 +507,16 @@ pub struct CliArgs {
         value_delimiter = ','
     )]
     pub ssh_jump_password_file: Vec<JumpPasswordFile>,
+
+    /// Also answer keyboard-interactive password prompts from the SSH password files, for servers
+    /// without plain password login
+    #[arg(
+        long,
+        env = "RUSTY_CONDUIT_SSH_SSH_ALLOW_KBD_INTERACTIVE",
+        action = ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    pub ssh_allow_kbd_interactive: bool,
 
     /// SSH client config file (ssh -F)
     #[arg(
@@ -469,12 +600,16 @@ pub struct CliInput {
     pub args: CliArgs,
     /// `--mitm-ca-passphrase` came from an actual command-line argument (not the env var).
     pub passphrase_from_cli: bool,
+    /// `--auth-password` came from an actual command-line argument (not the env var).
+    pub auth_password_from_cli: bool,
     /// `--socks-block-web` was explicitly provided (CLI or env).
     pub socks_block_web_explicit: bool,
     /// Resolved CLI/env value for `--socks-block-web` when `socks_block_web_explicit` is true.
     pub socks_block_web_value: bool,
     /// `--no-reconnect` was explicitly provided (CLI or env), so it overrides TOML.
     pub no_reconnect_explicit: bool,
+    /// `--ssh-allow-kbd-interactive` was explicitly provided (CLI or env), so it overrides TOML.
+    pub ssh_allow_kbd_interactive_explicit: bool,
 }
 
 impl CliInput {
@@ -506,6 +641,8 @@ impl CliInput {
         let args = CliArgs::from_arg_matches(matches)?;
         let passphrase_from_cli =
             matches.value_source("mitm_ca_passphrase") == Some(ValueSource::CommandLine);
+        let auth_password_from_cli =
+            matches.value_source("auth_password") == Some(ValueSource::CommandLine);
         let socks_block_web_explicit = matches!(
             matches.value_source("socks_block_web"),
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
@@ -515,12 +652,18 @@ impl CliInput {
             matches.value_source("no_reconnect"),
             Some(ValueSource::CommandLine | ValueSource::EnvVariable)
         );
+        let ssh_allow_kbd_interactive_explicit = matches!(
+            matches.value_source("ssh_allow_kbd_interactive"),
+            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+        );
         Ok(Self {
             args,
             passphrase_from_cli,
+            auth_password_from_cli,
             socks_block_web_explicit,
             socks_block_web_value,
             no_reconnect_explicit,
+            ssh_allow_kbd_interactive_explicit,
         })
     }
 }
@@ -542,10 +685,16 @@ pub struct FileConfig {
     pub block: Option<Vec<String>>,
     /// Blocklist files for the forward proxy, used exactly as written.
     pub block_lists: Option<Vec<PathBuf>>,
+    /// Start even when a file of `block_lists` or `reverse.block_lists` cannot be used.
+    pub allow_missing_block_list: Option<bool>,
+    /// Block private, loopback, link-local, and CGNAT networks, like `block` rules.
+    pub block_private: Option<bool>,
     /// Reject HTTP/HTTPS traffic over SOCKS4/4a/5 (works with or without MITM).
     pub socks_block_web: Option<bool>,
     /// HTML template file for proxy-generated HTTP error pages.
     pub error_page: Option<PathBuf>,
+    /// Credentials that clients of the forward and reverse proxies must present.
+    pub auth: Option<FileAuthConfig>,
     #[serde(default)]
     pub mitm: FileMitmConfig,
     #[serde(default)]
@@ -567,16 +716,26 @@ pub struct FileReverseConfig {
     pub max_connections: Option<usize>,
     pub allow: Option<Vec<String>>,
     pub block: Option<Vec<String>>,
+    /// Blocklist files for the reverse proxy, used exactly as written.
+    pub block_lists: Option<Vec<PathBuf>>,
+    /// Block private, loopback, link-local, and CGNAT networks, like `block` rules.
+    pub block_private: Option<bool>,
 }
 
-/// The `[mitm]` and `[logging]` tables, shared with the other rusty-conduit CLIs.
-pub use rusty_conduit_engine::cli_support::file::{FileLoggingConfig, FileMitmConfig};
+/// The `[auth]`, `[mitm]`, and `[logging]` tables, shared with the other rusty-conduit CLIs.
+pub use rusty_conduit_engine::cli_support::file::{
+    FileAuthConfig, FileLoggingConfig, FileMitmConfig,
+};
 
 /// `[ssh]` table of the TOML configuration file.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FileSshConfig {
     pub target: Option<String>,
+    /// `auto`, `russh`, or `openssh`.
+    pub backend: Option<SshBackend>,
+    /// known_hosts file for the built-in client.
+    pub known_hosts: Option<PathBuf>,
     pub bin: Option<PathBuf>,
     pub socks_bind: Option<IpAddr>,
     pub socks_port: Option<u16>,
@@ -586,6 +745,8 @@ pub struct FileSshConfig {
     pub password_file: Option<PathBuf>,
     /// Jump host to password file.
     pub jump_password_files: Option<BTreeMap<String, PathBuf>>,
+    /// Also answer keyboard-interactive password prompts from the password files.
+    pub allow_kbd_interactive: Option<bool>,
     pub config: Option<PathBuf>,
     pub jump: Option<String>,
     /// Human-readable duration such as `15s`.
@@ -632,7 +793,7 @@ fn file_duration(key: &'static str, value: Option<&str>) -> Result<Option<Durati
 
 /// Read a regular file of at most `max` bytes as UTF-8. The text is wiped when dropped, because
 /// both files read here can hold the CA passphrase.
-fn read_bounded(path: &Path, max: usize) -> io::Result<Zeroizing<String>> {
+pub(crate) fn read_bounded(path: &Path, max: usize) -> io::Result<Zeroizing<String>> {
     let too_large = || io::Error::other(format!("larger than {} KiB", max / 1024));
     let check = |metadata: fs::Metadata| {
         if !metadata.is_file() {
@@ -674,6 +835,19 @@ impl FileConfig {
         })?;
         Self::from_toml_str(&text, path)
     }
+
+    /// Names of the settings that hold a secret in clear text in this file.
+    fn inline_secrets(&self) -> Vec<String> {
+        let auth_password = self.auth.as_ref().and_then(|a| a.password.as_ref());
+        [
+            ("auth.password", auth_password),
+            ("mitm.ca_passphrase", self.mitm.ca_passphrase.as_ref()),
+        ]
+        .into_iter()
+        .filter(|(_, secret)| secret.is_some())
+        .map(|(key, _)| key.to_string())
+        .collect()
+    }
 }
 
 /// Where the MITM CA comes from (only present when MITM mode is ON).
@@ -686,6 +860,9 @@ pub struct Config {
     pub bind: IpAddr,
     pub http_port: u16,
     pub socks_port: u16,
+    /// Credentials that clients of both proxies must present (off by default). `Debug` redacts
+    /// the password.
+    pub auth: AuthSettings,
     /// Maximum concurrent client connections (`0` = unlimited).
     pub max_connections: usize,
     /// Idle time before TCP keepalive probes start (`0` = keepalive disabled). Applies to
@@ -702,6 +879,10 @@ pub struct Config {
     /// Blocklist files for the forward proxy. With at least one, `allow` holds exceptions to
     /// the lists and is never an allowlist.
     pub block_lists: Vec<PathBuf>,
+    /// Start even when a file of `block_lists` or `reverse_block_lists` cannot be used.
+    pub allow_missing_block_list: bool,
+    /// Block [`crate::filter::private_network_rules`] as well, as if they were in `block`.
+    pub block_private: bool,
     /// Remote bind address for `ssh -R` on the SSH target.
     pub reverse_bind: IpAddr,
     /// Remote HTTP/HTTPS reverse proxy port (`0` = disabled).
@@ -715,6 +896,10 @@ pub struct Config {
     pub reverse_allow: Vec<FilterRule>,
     /// Reverse proxy destination blocklist (combine with `reverse_allow` to carve out exceptions).
     pub reverse_block: Vec<FilterRule>,
+    /// Blocklist files for the reverse proxy; `reverse_allow` holds exceptions to them.
+    pub reverse_block_lists: Vec<PathBuf>,
+    /// Block [`crate::filter::private_network_rules`] as well, as if they were in `reverse_block`.
+    pub reverse_block_private: bool,
     pub mitm_ca_cert: Option<PathBuf>,
     pub mitm_ca_key: Option<PathBuf>,
     pub mitm_ca_p12: Option<PathBuf>,
@@ -740,10 +925,20 @@ pub struct Config {
     pub socks_log: Option<PathBuf>,
     /// The passphrase was supplied as a CLI argument (triggers an `INFO` notice).
     pub passphrase_from_cli: bool,
+    /// The inbound password was supplied as a CLI argument (triggers a warning).
+    pub auth_password_from_cli: bool,
+    /// Settings that hold a secret in clear text in the config file (names only).
+    pub file_secrets: Vec<String>,
     /// Notices produced while merging the config file (for example a deprecated key).
     pub file_notices: Vec<String>,
     /// SSH destination; required by [`Config::validate`].
     pub ssh_target: Option<String>,
+    pub ssh_backend: SshBackend,
+    /// known_hosts file for the built-in client (`None` = the standard files).
+    pub ssh_known_hosts: Option<PathBuf>,
+    /// Options only OpenSSH has that a flag, variable, or file set, even to their default value.
+    /// See [`Config::openssh_only_options`].
+    pub openssh_options_set: Vec<&'static str>,
     pub ssh_bin: PathBuf,
     pub ssh_socks_bind: IpAddr,
     /// Local `ssh -D` port (`0` = ephemeral).
@@ -753,6 +948,8 @@ pub struct Config {
     pub ssh_identity: Option<PathBuf>,
     pub ssh_password_file: Option<PathBuf>,
     pub ssh_jump_password_files: Vec<JumpPasswordFile>,
+    /// Also answer keyboard-interactive password prompts from the password files.
+    pub ssh_allow_kbd_interactive: bool,
     pub ssh_config: Option<PathBuf>,
     pub ssh_jump: Option<String>,
     pub ssh_server_alive_interval: Duration,
@@ -772,15 +969,20 @@ impl fmt::Debug for Config {
             .field("bind", &self.bind)
             .field("http_port", &self.http_port)
             .field("socks_port", &self.socks_port)
+            .field("auth", &self.auth)
             .field("max_connections", &self.max_connections)
             .field("tcp_keepalive", &self.tcp_keepalive)
             .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
             .field("tcp_keepalive_retries", &self.tcp_keepalive_retries)
             .field("block_lists", &self.block_lists)
+            .field("allow_missing_block_list", &self.allow_missing_block_list)
+            .field("block_private", &self.block_private)
             .field("reverse_bind", &self.reverse_bind)
             .field("reverse_http_port", &self.reverse_http_port)
             .field("reverse_socks_port", &self.reverse_socks_port)
             .field("reverse_max_connections", &self.reverse_max_connections)
+            .field("reverse_block_lists", &self.reverse_block_lists)
+            .field("reverse_block_private", &self.reverse_block_private)
             .field("mitm_ca_cert", &self.mitm_ca_cert)
             .field("mitm_ca_key", &self.mitm_ca_key)
             .field("mitm_ca_p12", &self.mitm_ca_p12)
@@ -804,8 +1006,13 @@ impl fmt::Debug for Config {
             .field("http_access_log", &self.http_access_log)
             .field("socks_log", &self.socks_log)
             .field("passphrase_from_cli", &self.passphrase_from_cli)
+            .field("auth_password_from_cli", &self.auth_password_from_cli)
+            .field("file_secrets", &self.file_secrets)
             .field("file_notices", &self.file_notices)
             .field("ssh_target", &self.ssh_target)
+            .field("ssh_backend", &self.ssh_backend)
+            .field("ssh_known_hosts", &self.ssh_known_hosts)
+            .field("openssh_options_set", &self.openssh_options_set)
             .field("ssh_bin", &self.ssh_bin)
             .field("ssh_socks_bind", &self.ssh_socks_bind)
             .field("ssh_socks_port", &self.ssh_socks_port)
@@ -814,6 +1021,7 @@ impl fmt::Debug for Config {
             .field("ssh_identity", &self.ssh_identity)
             .field("ssh_password_file", &self.ssh_password_file)
             .field("ssh_jump_password_files", &self.ssh_jump_password_files)
+            .field("ssh_allow_kbd_interactive", &self.ssh_allow_kbd_interactive)
             .field("ssh_config", &self.ssh_config)
             .field("ssh_jump", &self.ssh_jump)
             .field("ssh_server_alive_interval", &self.ssh_server_alive_interval)
@@ -840,6 +1048,7 @@ impl Default for Config {
             bind: DEFAULT_BIND,
             http_port: DEFAULT_HTTP_PORT,
             socks_port: DEFAULT_SOCKS_PORT,
+            auth: AuthSettings::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
             tcp_keepalive: KeepaliveSettings::DEFAULT.idle,
             tcp_keepalive_interval: KeepaliveSettings::DEFAULT.interval,
@@ -847,12 +1056,16 @@ impl Default for Config {
             allow: Vec::new(),
             block: Vec::new(),
             block_lists: Vec::new(),
+            allow_missing_block_list: false,
+            block_private: false,
             reverse_bind: DEFAULT_REVERSE_BIND,
             reverse_http_port: 0,
             reverse_socks_port: 0,
             reverse_max_connections: DEFAULT_MAX_CONNECTIONS,
             reverse_allow: Vec::new(),
             reverse_block: Vec::new(),
+            reverse_block_lists: Vec::new(),
+            reverse_block_private: false,
             mitm_ca_cert: None,
             mitm_ca_key: None,
             mitm_ca_p12: None,
@@ -870,8 +1083,13 @@ impl Default for Config {
             http_access_log: None,
             socks_log: None,
             passphrase_from_cli: false,
+            auth_password_from_cli: false,
+            file_secrets: Vec::new(),
             file_notices: Vec::new(),
             ssh_target: None,
+            ssh_backend: SshBackend::Auto,
+            ssh_known_hosts: None,
+            openssh_options_set: Vec::new(),
             ssh_bin: PathBuf::from(DEFAULT_SSH_BIN),
             ssh_socks_bind: DEFAULT_SSH_SOCKS_BIND,
             ssh_socks_port: DEFAULT_SSH_SOCKS_PORT,
@@ -880,6 +1098,7 @@ impl Default for Config {
             ssh_identity: None,
             ssh_password_file: None,
             ssh_jump_password_files: Vec::new(),
+            ssh_allow_kbd_interactive: false,
             ssh_config: None,
             ssh_jump: None,
             ssh_server_alive_interval: DEFAULT_SSH_SERVER_ALIVE_INTERVAL,
@@ -891,6 +1110,54 @@ impl Default for Config {
             ssh_extra_args: Vec::new(),
         }
     }
+}
+
+/// The filter of one proxy. `with_blocklists` makes `allow` hold only exceptions.
+fn build_filter(
+    allow: &[FilterRule],
+    block: &[FilterRule],
+    block_private: bool,
+    with_blocklists: bool,
+) -> Option<HostFilter> {
+    let (allow, mut block) = (allow.to_vec(), block.to_vec());
+    if block_private {
+        block.extend(private_network_rules());
+    }
+    if with_blocklists {
+        HostFilter::from_lists_with_blocklists(allow, block)
+    } else {
+        HostFilter::from_lists(allow, block)
+    }
+}
+
+/// The notice for a proxy whose `allow` rules are only exceptions, which surprises users who meant
+/// an allowlist.
+fn exceptions_notice(
+    prefix: &str,
+    block_private: bool,
+    block_lists: bool,
+    allow_missing: bool,
+) -> Option<String> {
+    if block_private {
+        return Some(format!(
+            "NOTICE: with --{prefix}block-private, --{prefix}allow rules are exceptions to the \
+             blocked networks, not an allowlist: every other destination is allowed"
+        ));
+    }
+    if !block_lists {
+        return None;
+    }
+    let mut notice = format!(
+        "NOTICE: with --{prefix}block-list, --{prefix}allow rules are exceptions to the \
+         blocklists, not an allowlist: every other destination is allowed"
+    );
+    if allow_missing {
+        notice.push_str(
+            ". If a file cannot be used at startup, they stay an allowlist until a restart finds \
+             every file",
+        );
+    }
+    Some(notice)
 }
 
 impl Config {
@@ -909,6 +1176,7 @@ impl Config {
         let file = file.unwrap_or_default();
         let d = Config::default();
         let a = cli.args;
+        let file_secrets = file.inline_secrets();
 
         // `mitm.cert_ttl`, then `logging.level` / `logging.format`: the former error order.
         let file_value = |e: FileValueError| ConfigError::InvalidFileValue {
@@ -964,6 +1232,13 @@ impl Config {
         } else {
             file.ssh.no_reconnect.unwrap_or(d.no_reconnect)
         };
+        let ssh_allow_kbd_interactive = if cli.ssh_allow_kbd_interactive_explicit {
+            a.ssh_allow_kbd_interactive
+        } else {
+            file.ssh
+                .allow_kbd_interactive
+                .unwrap_or(d.ssh_allow_kbd_interactive)
+        };
         let file_allow = file_filter_rules("allow", file.allow)?;
         let file_block = file_filter_rules("block", file.block)?;
         let file_reverse_allow = file_filter_rules("reverse.allow", file.reverse.allow)?;
@@ -983,6 +1258,11 @@ impl Config {
         } else {
             a.connection.block_list
         };
+        let reverse_block_lists = if a.reverse_block_list.is_empty() {
+            file.reverse.block_lists.unwrap_or_default()
+        } else {
+            a.reverse_block_list
+        };
         let reverse_allow = if a.reverse_allow.is_empty() {
             file_reverse_allow
         } else {
@@ -994,11 +1274,36 @@ impl Config {
             a.reverse_block
         };
 
+        let mut auth_cli = AuthCliValues::default();
+        auth_cli.username = a.auth.auth_user;
+        auth_cli.password = a.auth.auth_password;
+        auth_cli.password_file = a.auth.auth_password_file;
+        let auth = merge_auth(auth_cli, file.auth)?;
+
         let ssh_extra_args = if a.ssh_args.is_empty() {
             file.ssh.extra_args.unwrap_or_default()
         } else {
             a.ssh_args
         };
+
+        let openssh_options_set = [
+            ("--ssh-bin", a.ssh_bin.is_some() || file.ssh.bin.is_some()),
+            (
+                "--ssh-config",
+                a.ssh_config.is_some() || file.ssh.config.is_some(),
+            ),
+            (
+                "--ssh-socks-bind",
+                a.ssh_socks_bind.is_some() || file.ssh.socks_bind.is_some(),
+            ),
+            (
+                "--ssh-socks-port",
+                a.ssh_socks_port.is_some() || file.ssh.socks_port.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect();
 
         let max_connections = a
             .connection
@@ -1014,6 +1319,7 @@ impl Config {
                 .socks_port
                 .or(file.socks_port)
                 .unwrap_or(d.socks_port),
+            auth,
             max_connections,
             tcp_keepalive: a
                 .connection
@@ -1033,6 +1339,9 @@ impl Config {
             allow,
             block,
             block_lists,
+            allow_missing_block_list: a.allow_missing_block_list
+                || file.allow_missing_block_list.unwrap_or(false),
+            block_private: a.connection.block_private || file.block_private.unwrap_or(false),
             reverse_bind: a
                 .reverse_bind
                 .or(file.reverse.bind)
@@ -1052,6 +1361,9 @@ impl Config {
                 .unwrap_or(max_connections),
             reverse_allow,
             reverse_block,
+            reverse_block_lists,
+            reverse_block_private: a.reverse_block_private
+                || file.reverse.block_private.unwrap_or(false),
             mitm_ca_cert: mitm.ca_cert,
             mitm_ca_key: mitm.ca_key,
             mitm_ca_p12: mitm.ca_p12,
@@ -1069,8 +1381,13 @@ impl Config {
             http_access_log: logging.http_access_log,
             socks_log: logging.socks_log,
             passphrase_from_cli: cli.passphrase_from_cli,
+            auth_password_from_cli: cli.auth_password_from_cli,
+            file_secrets,
             file_notices: mitm.notices,
             ssh_target: a.target.or(a.target_option).or(file.ssh.target),
+            ssh_backend: a.ssh_backend.or(file.ssh.backend).unwrap_or(d.ssh_backend),
+            ssh_known_hosts: a.ssh_known_hosts.or(file.ssh.known_hosts),
+            openssh_options_set,
             ssh_bin: a.ssh_bin.or(file.ssh.bin).unwrap_or(d.ssh_bin),
             ssh_socks_bind: a
                 .ssh_socks_bind
@@ -1097,6 +1414,7 @@ impl Config {
             } else {
                 a.ssh_jump_password_file
             },
+            ssh_allow_kbd_interactive,
             ssh_config: a.ssh_config.or(file.ssh.config),
             ssh_jump: a.ssh_jump.or(file.ssh.jump),
             ssh_server_alive_interval: a
@@ -1149,10 +1467,26 @@ impl Config {
                 self.block_lists.len(),
             )));
         }
+        if self.reverse_block_lists.len() > MAX_LISTS {
+            return Err(ConfigError::ReverseBlockLists(BlocklistError::TooMany(
+                self.reverse_block_lists.len(),
+            )));
+        }
         match self.ssh_target.as_deref() {
             None => return Err(ConfigError::MissingSshTarget),
             Some(target) if target.trim().is_empty() => return Err(ConfigError::EmptySshTarget),
             Some(_) => {}
+        }
+        let openssh_options = self.openssh_only_options();
+        if self.ssh_backend == SshBackend::Russh && !openssh_options.is_empty() {
+            return Err(ConfigError::OpensshOnlyOptions(openssh_options));
+        }
+        if self.ssh_known_hosts.is_some() && !self.uses_russh() {
+            let reason = match self.ssh_backend {
+                SshBackend::Openssh => "--ssh-backend openssh".to_owned(),
+                _ => format!("because of {}", openssh_options.join(", ")),
+            };
+            return Err(ConfigError::KnownHostsNeedsRussh(reason));
         }
         if self.reconnect_initial_delay > self.reconnect_max_delay {
             return Err(ConfigError::ReconnectDelayOrder {
@@ -1188,19 +1522,52 @@ impl Config {
     }
 
     /// The configured forward destination filter, or `None` when unfiltered. The blocklist
-    /// files are not part of it; with them, `allow` alone gives no filter.
+    /// files are not part of it; with them, `allow` alone gives no filter. `block_private` counts
+    /// as `block` rules.
+    ///
+    /// It takes the blocklist files as loaded; see [`Self::forward_filter_with`].
     pub fn forward_filter(&self) -> Option<HostFilter> {
-        let (allow, block) = (self.allow.clone(), self.block.clone());
-        if self.block_lists.is_empty() {
-            HostFilter::from_lists(allow, block)
-        } else {
-            HostFilter::from_lists_with_blocklists(allow, block)
-        }
+        self.build_forward_filter(!self.block_lists.is_empty())
     }
 
-    /// The configured reverse destination filter, or `None` when unfiltered.
+    /// [`Self::forward_filter`] next to the blocklist files as they were loaded. While
+    /// `allow_missing_block_list` lets a file be missing, `allow` stays an allowlist: exceptions
+    /// to lists that block nothing would allow every destination.
+    pub fn forward_filter_with(&self, files: Option<&BlocklistFiles>) -> Option<HostFilter> {
+        self.build_forward_filter(self.allow_holds_exceptions(files))
+    }
+
+    fn build_forward_filter(&self, with_blocklists: bool) -> Option<HostFilter> {
+        build_filter(
+            &self.allow,
+            &self.block,
+            self.block_private,
+            with_blocklists,
+        )
+    }
+
+    /// The configured reverse destination filter, or `None` when unfiltered. Like
+    /// [`Self::forward_filter`], with the reverse settings.
     pub fn reverse_filter(&self) -> Option<HostFilter> {
-        HostFilter::from_lists(self.reverse_allow.clone(), self.reverse_block.clone())
+        self.build_reverse_filter(!self.reverse_block_lists.is_empty())
+    }
+
+    /// Like [`Self::forward_filter_with`], with the reverse settings.
+    pub fn reverse_filter_with(&self, files: Option<&BlocklistFiles>) -> Option<HostFilter> {
+        self.build_reverse_filter(self.allow_holds_exceptions(files))
+    }
+
+    fn build_reverse_filter(&self, with_blocklists: bool) -> Option<HostFilter> {
+        build_filter(
+            &self.reverse_allow,
+            &self.reverse_block,
+            self.reverse_block_private,
+            with_blocklists,
+        )
+    }
+
+    fn allow_holds_exceptions(&self, files: Option<&BlocklistFiles>) -> bool {
+        files.is_some_and(|files| !self.allow_missing_block_list || files.all_loaded())
     }
 
     /// The configured MITM CA source, or `None` when MITM mode is OFF.
@@ -1218,6 +1585,34 @@ impl Config {
     /// Whether HTTPS MITM inspection is enabled (a complete CA source is configured).
     pub fn mitm_enabled(&self) -> bool {
         self.ca_source().is_some()
+    }
+
+    /// The options in use that the built-in SSH client does not have.
+    pub fn openssh_only_options(&self) -> Vec<&'static str> {
+        let d = Config::default();
+        [
+            ("--ssh-bin", self.ssh_bin != d.ssh_bin),
+            ("--ssh-config", self.ssh_config.is_some()),
+            ("--ssh-socks-bind", self.ssh_socks_bind != d.ssh_socks_bind),
+            ("--ssh-socks-port", self.ssh_socks_port != d.ssh_socks_port),
+            (
+                "extra SSH arguments (ssh.extra_args)",
+                !self.ssh_extra_args.is_empty(),
+            ),
+        ]
+        .into_iter()
+        .filter(|(name, used)| *used || self.openssh_options_set.contains(name))
+        .map(|(name, _)| name)
+        .collect()
+    }
+
+    /// Whether the built-in SSH client runs the tunnel, and not the system `ssh`.
+    pub fn uses_russh(&self) -> bool {
+        match self.ssh_backend {
+            SshBackend::Auto => self.openssh_only_options().is_empty(),
+            SshBackend::Russh => true,
+            SshBackend::Openssh => false,
+        }
     }
 
     /// Whether both listeners share one port (single-port first-byte multiplexing).
@@ -1273,20 +1668,39 @@ impl Config {
     pub fn notices(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.is_non_loopback_bind() {
-            out.push(format!(
-                "SECURITY NOTICE: binding to non-loopback address {}; rusty-conduit-ssh has NO \
-                 authentication, so anyone who can reach this address can use the proxy",
-                self.bind
-            ));
+            out.push(if self.auth.enabled() {
+                format!(
+                    "SECURITY NOTICE: binding to non-loopback address {}; clients send the proxy \
+                     password in clear text, so use it only on a trusted network",
+                    self.bind
+                )
+            } else {
+                format!(
+                    "SECURITY NOTICE: binding to non-loopback address {}; rusty-conduit-ssh is \
+                     running with NO authentication, so anyone who can reach this address can use \
+                     the proxy; set --auth-user and --auth-password-file to require a password",
+                    self.bind
+                )
+            });
         }
         if self.reverse_enabled() && !self.reverse_bind.is_loopback() {
-            out.push(format!(
-                "SECURITY NOTICE: reverse proxy binds to non-loopback address {} on the SSH \
-                 target (requires sshd GatewayPorts); it has NO authentication, so anyone who \
-                 can reach that address can egress through this machine and reach its local \
-                 services",
-                self.reverse_bind
-            ));
+            out.push(if self.auth.enabled() {
+                format!(
+                    "SECURITY NOTICE: reverse proxy binds to non-loopback address {} on the SSH \
+                     target (requires sshd GatewayPorts); clients send the proxy password in clear \
+                     text, so use it only on a trusted network",
+                    self.reverse_bind
+                )
+            } else {
+                format!(
+                    "SECURITY NOTICE: reverse proxy binds to non-loopback address {} on the SSH \
+                     target (requires sshd GatewayPorts); it is running with NO authentication, so \
+                     anyone who can reach that address can egress through this machine and reach \
+                     its local services; set --auth-user and --auth-password-file to require a \
+                     password",
+                    self.reverse_bind
+                )
+            });
         }
         // `ssh -D` runs with only the reverse proxy enabled, too.
         if !self.ssh_socks_bind.is_loopback() {
@@ -1306,23 +1720,86 @@ impl Config {
                     .to_string(),
             );
         }
-        if !self.block_lists.is_empty() {
-            if !self.forward_enabled() {
+        if !self.forward_enabled() {
+            if !self.block_lists.is_empty() {
                 out.push(
                     "NOTICE: --block-list has no effect: it applies to the forward proxy, which \
                      is disabled"
                         .to_string(),
                 );
-            } else if !self.allow.is_empty() && self.block.is_empty() {
+            }
+        } else if !self.allow.is_empty() && self.block.is_empty() {
+            out.extend(exceptions_notice(
+                "",
+                self.block_private,
+                !self.block_lists.is_empty(),
+                self.allow_missing_block_list,
+            ));
+        }
+        if !self.reverse_enabled() {
+            if !self.reverse_block_lists.is_empty() {
                 out.push(
-                    "NOTICE: with --block-list, --allow rules are exceptions to the blocklists, \
-                     not an allowlist: every other destination is allowed"
+                    "NOTICE: --reverse-block-list has no effect: it applies to the reverse proxy, \
+                     which is disabled"
                         .to_string(),
                 );
             }
+        } else if !self.reverse_allow.is_empty() && self.reverse_block.is_empty() {
+            out.extend(exceptions_notice(
+                "reverse-",
+                self.reverse_block_private,
+                !self.reverse_block_lists.is_empty(),
+                self.allow_missing_block_list,
+            ));
         }
         out.extend(self.file_notices.iter().cloned());
         out
+    }
+
+    /// Warnings about secrets in clear text on the command line or in the config file.
+    pub fn inline_secret_warnings(&self) -> Vec<String> {
+        const CLI: &str = "the command line";
+        let mut out = Vec::new();
+        if self.auth_password_from_cli {
+            out.push(inline_secret_warning(CLI, "auth.password"));
+        }
+        if self.passphrase_from_cli {
+            out.push(inline_secret_warning(CLI, "mitm.ca_passphrase"));
+        }
+        for key in &self.file_secrets {
+            out.push(inline_secret_warning("the config file", key));
+        }
+        out.iter().map(|w| format!("WARN: {w}")).collect()
+    }
+
+    /// Warnings about files with secrets that other users can access (Unix). Looks at the files.
+    /// The config file counts only when it holds a secret itself.
+    pub fn secret_file_warnings(&self) -> Vec<String> {
+        let config = self
+            .config_path
+            .as_ref()
+            .filter(|_| !self.file_secrets.is_empty());
+        let jump_files = self
+            .ssh_jump_password_files
+            .iter()
+            .map(|jump| (Some(&jump.path), "--ssh-jump-password-file"));
+        [
+            (config, "--config"),
+            (self.auth.password_file.as_ref(), "auth.password_file"),
+            (
+                self.mitm_ca_passphrase_file.as_ref(),
+                "mitm.ca_passphrase_file",
+            ),
+            (self.mitm_ca_key.as_ref(), "mitm.ca_key"),
+            (self.mitm_ca_p12.as_ref(), "mitm.ca_p12"),
+            (self.ssh_identity.as_ref(), "--ssh-identity"),
+            (self.ssh_password_file.as_ref(), "--ssh-password-file"),
+        ]
+        .into_iter()
+        .chain(jump_files)
+        .filter_map(|(path, label)| check_secret_file_permissions(path?, label))
+        .map(|w| format!("WARN: {w}"))
+        .collect()
     }
 
     /// Forward (`ssh -D`) listener settings for the engine [`Server`](crate::server::Server).
@@ -1496,13 +1973,17 @@ impl Config {
             n => format!(" blocklists={n}"),
         };
         let reverse = if self.reverse_enabled() {
+            let reverse_blocklists = match self.reverse_block_lists.len() {
+                0 => String::new(),
+                n => format!(" reverse_blocklists={n}"),
+            };
             let reverse_filter = self
                 .reverse_filter()
                 .map(|f| format!(" reverse_filter={}({})", f.mode_str(), f.len()))
                 .unwrap_or_default();
             format!(
                 " reverse_bind={} reverse_http_port={} reverse_socks_port={} reverse_multiplexed={} \
-                 reverse_max_connections={}{reverse_filter}",
+                 reverse_max_connections={}{reverse_filter}{reverse_blocklists}",
                 self.reverse_bind,
                 port(self.reverse_http_port),
                 port(self.reverse_socks_port),
@@ -1513,9 +1994,9 @@ impl Config {
             String::new()
         };
         format!(
-            "bind={} http_port={} socks_port={} multiplexed={} max_connections={} tcp_keepalive={keepalive} mitm={} \
+            "bind={} http_port={} socks_port={} multiplexed={} auth={} max_connections={} tcp_keepalive={keepalive} mitm={} \
              mitm_cert_ttl={} mitm_cert_cache_max_entries={} mitm_upstream_tls={upstream_tls} mitm_bypass_hosts={} socks_block_web={} error_page={} log_level={} log_format={} http_access_log={} socks_log={} \
-             config={} ssh_target={} ssh_bin={} ssh_socks_bind={} ssh_socks_port={} \
+             config={} ssh_target={} ssh_backend={} ssh_bin={} ssh_socks_bind={} ssh_socks_port={} \
              ssh_ip_version={} ssh_server_alive_interval={} ssh_server_alive_count_max={} \
              no_reconnect={} reconnect_initial_delay={} reconnect_max_delay={} \
              ssh_startup_timeout={} ssh_extra_args={}{filter}{blocklists}{reverse}",
@@ -1523,6 +2004,7 @@ impl Config {
             port(self.http_port),
             port(self.socks_port),
             self.is_multiplexed(),
+            if self.auth.enabled() { "on" } else { "off" },
             cap(self.max_connections),
             mitm,
             humantime::format_duration(self.mitm_cert_ttl),
@@ -1539,6 +2021,7 @@ impl Config {
             path(&self.socks_log),
             path(&self.config_path),
             self.ssh_target.as_deref().unwrap_or("none"),
+            if self.uses_russh() { "russh" } else { "openssh" },
             self.ssh_bin.display(),
             self.ssh_socks_bind,
             if self.ssh_socks_port == 0 {
@@ -1567,6 +2050,9 @@ mod tests {
     /// Serializes tests that read or mutate process environment variables.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A password that must never show up in any output.
+    const CANARY: &str = "canary-secret";
+
     const ENV_VARS: &[&str] = &[
         "RUSTY_CONDUIT_SSH_CONFIG",
         "RUSTY_CONDUIT_SSH_BIND",
@@ -1579,6 +2065,13 @@ mod tests {
         "RUSTY_CONDUIT_SSH_ALLOW",
         "RUSTY_CONDUIT_SSH_BLOCK",
         "RUSTY_CONDUIT_SSH_BLOCK_LIST",
+        "RUSTY_CONDUIT_SSH_BLOCK_PRIVATE",
+        "RUSTY_CONDUIT_SSH_ALLOW_MISSING_BLOCK_LIST",
+        "RUSTY_CONDUIT_SSH_AUTH_USER",
+        "RUSTY_CONDUIT_SSH_AUTH_PASSWORD",
+        "RUSTY_CONDUIT_SSH_AUTH_PASSWORD_FILE",
+        "RUSTY_CONDUIT_SSH_REVERSE_BLOCK_LIST",
+        "RUSTY_CONDUIT_SSH_REVERSE_BLOCK_PRIVATE",
         "RUSTY_CONDUIT_SSH_REVERSE_BIND",
         "RUSTY_CONDUIT_SSH_REVERSE_HTTP_PORT",
         "RUSTY_CONDUIT_SSH_REVERSE_SOCKS_PORT",
@@ -1602,6 +2095,9 @@ mod tests {
         "RUSTY_CONDUIT_SSH_HTTP_ACCESS_LOG",
         "RUSTY_CONDUIT_SSH_SOCKS_LOG",
         "RUSTY_CONDUIT_SSH_TARGET",
+        "RUSTY_CONDUIT_SSH_SSH_BACKEND",
+        "RUSTY_CONDUIT_SSH_SSH_KNOWN_HOSTS",
+        "RUSTY_CONDUIT_SSH_SSH_ALLOW_KBD_INTERACTIVE",
         "RUSTY_CONDUIT_SSH_SSH_BIN",
         "RUSTY_CONDUIT_SSH_SSH_SOCKS_BIND",
         "RUSTY_CONDUIT_SSH_SSH_SOCKS_PORT",
@@ -2496,6 +2992,123 @@ extra_args = ["-o", "Compression=yes"]
         assert_eq!(cfg.reconnect_max_delay, Duration::from_secs(42));
         assert_eq!(cfg.ssh_startup_timeout, Duration::from_secs(52));
         assert_eq!(cfg.ssh_extra_args, ["-o", "LogLevel=ERROR"]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn ssh_backend_precedence() {
+        let path = temp_file("[ssh]\nbackend = \"openssh\"\n");
+        let file = path.to_str().unwrap();
+        {
+            let _env = EnvGuard::new(&[]);
+            let cfg = load(&[]).unwrap();
+            assert_eq!(cfg.ssh_backend, SshBackend::Auto);
+            assert!(cfg.uses_russh());
+            assert!(cfg.summary().contains(" ssh_backend=russh "));
+            let cfg = load(&["--config", file]).unwrap();
+            assert_eq!(cfg.ssh_backend, SshBackend::Openssh);
+            assert!(!cfg.uses_russh());
+            assert!(cfg.summary().contains(" ssh_backend=openssh "));
+            let args = ["rusty-conduit-ssh", "--ssh-backend", "putty"];
+            assert!(CliInput::try_parse_from(args).is_err());
+        }
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SSH_SSH_BACKEND", "russh")]);
+        let cfg = load(&["--config", file]).unwrap();
+        assert_eq!(cfg.ssh_backend, SshBackend::Russh);
+        let cfg = load(&["--config", file, "--ssh-backend", "auto"]).unwrap();
+        assert_eq!(cfg.ssh_backend, SshBackend::Auto);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn options_of_openssh_select_it_and_exclude_russh() {
+        let options: [(&[&str], &str, &str, &str); 5] = [
+            (
+                &["--ssh-bin", "ssh"],
+                "--ssh-bin",
+                "SSH_BIN",
+                "bin = \"ssh\"",
+            ),
+            (
+                &["-F", "/x"],
+                "--ssh-config",
+                "SSH_CONFIG",
+                "config = \"/x\"",
+            ),
+            (
+                &["--ssh-socks-bind", "127.0.0.1"],
+                "--ssh-socks-bind",
+                "SSH_SOCKS_BIND",
+                "socks_bind = \"127.0.0.1\"",
+            ),
+            (
+                &["--ssh-socks-port", "0"],
+                "--ssh-socks-port",
+                "SSH_SOCKS_PORT",
+                "socks_port = 0",
+            ),
+            (&["--", "-4"], "ssh.extra_args", "", "extra_args = [\"-4\"]"),
+        ];
+        // They count even with the default value, and wherever they come from.
+        for (args, name, env, toml) in options {
+            let check = |args: &[&str]| {
+                let cfg = load(args).unwrap();
+                assert!(!cfg.uses_russh(), "{args:?}");
+                let args = [&["--ssh-backend", "russh"], args].concat();
+                let err = load(&args).unwrap_err().to_string();
+                assert!(err.contains(name), "{args:?}: {err}");
+                assert!(err.contains("which only OpenSSH has"), "{err}");
+            };
+            {
+                let _env = EnvGuard::new(&[]);
+                check(args);
+                let path = temp_file(&format!("[ssh]\n{toml}\n"));
+                check(&["--config", path.to_str().unwrap()]);
+                fs::remove_file(path).ok();
+            }
+            if !env.is_empty() {
+                let value = toml.split(" = ").nth(1).unwrap().trim_matches('"');
+                let _env = EnvGuard::new(&[(&format!("RUSTY_CONDUIT_SSH_{env}"), value)]);
+                check(&[]);
+            }
+        }
+    }
+
+    #[test]
+    fn known_hosts_and_keyboard_interactive_settings() {
+        let text = "[ssh]\nknown_hosts = \"/file/kh\"\nallow_kbd_interactive = true\n";
+        let path = temp_file(text);
+        let file = path.to_str().unwrap();
+        {
+            let _env = EnvGuard::new(&[]);
+            let cfg = load(&[]).unwrap();
+            assert_eq!(cfg.ssh_known_hosts, None);
+            assert!(!cfg.ssh_allow_kbd_interactive);
+            let cfg = load(&["--config", file]).unwrap();
+            assert_eq!(cfg.ssh_known_hosts, Some(PathBuf::from("/file/kh")));
+            assert!(cfg.ssh_allow_kbd_interactive);
+            assert!(
+                load(&["--ssh-allow-kbd-interactive"])
+                    .unwrap()
+                    .ssh_allow_kbd_interactive
+            );
+            // OpenSSH would silently not use the file.
+            for args in [&["--ssh-backend", "openssh"][..], &["--ssh-bin", "ssh"]] {
+                let args = [&["--ssh-known-hosts", "/x"], args].concat();
+                let err = load(&args).unwrap_err().to_string();
+                assert!(err.contains(args[2]), "{err}");
+                assert!(err.contains("UserKnownHostsFile"), "{err}");
+            }
+        }
+        let _env = EnvGuard::new(&[
+            ("RUSTY_CONDUIT_SSH_SSH_KNOWN_HOSTS", "/env/kh"),
+            ("RUSTY_CONDUIT_SSH_SSH_ALLOW_KBD_INTERACTIVE", "false"),
+        ]);
+        let cfg = load(&["--config", file]).unwrap();
+        assert_eq!(cfg.ssh_known_hosts, Some(PathBuf::from("/env/kh")));
+        assert!(!cfg.ssh_allow_kbd_interactive);
+        let cfg = load(&["--config", file, "--ssh-known-hosts", "/cli/kh"]).unwrap();
+        assert_eq!(cfg.ssh_known_hosts, Some(PathBuf::from("/cli/kh")));
         fs::remove_file(path).ok();
     }
 
@@ -3535,5 +4148,393 @@ block = ["127.0.0.0/8", "::1"]
             err.starts_with(&format!("cannot read --error-page {}", missing.display())),
             "{err}"
         );
+    }
+    // ---- Inbound authentication, --block-private, and secrets ----
+
+    #[test]
+    fn auth_precedence_cli_over_env_over_toml() {
+        let path = temp_file("[auth]\nusername = \"file\"\npassword_file = \"/file/pw\"\n");
+        let config = ["--config", path.to_str().unwrap()];
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().auth.enabled());
+        let auth = load(&config).unwrap().auth;
+        assert_eq!(auth.username.as_deref(), Some("file"));
+        assert_eq!(auth.password_file, Some("/file/pw".into()));
+        drop(env);
+
+        let _env = EnvGuard::new(&[
+            ("RUSTY_CONDUIT_SSH_AUTH_USER", "env"),
+            ("RUSTY_CONDUIT_SSH_AUTH_PASSWORD", CANARY),
+        ]);
+        let cfg = load(&config).unwrap();
+        assert_eq!(cfg.auth.username.as_deref(), Some("env"));
+        assert!(cfg.auth.password.is_some() && cfg.auth.password_file.is_none());
+        assert!(cfg
+            .auth
+            .resolve()
+            .unwrap()
+            .unwrap()
+            .verify(b"env", CANARY.as_bytes()));
+        // A password in the environment is not reported.
+        assert!(cfg.inline_secret_warnings().is_empty());
+        let cfg = load(&["--auth-user", "cli"]).unwrap();
+        assert_eq!(cfg.auth.username.as_deref(), Some("cli"));
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn half_an_auth_configuration_is_fatal() {
+        let _env = EnvGuard::new(&[]);
+        for args in [
+            &["--auth-user", "alice"][..],
+            &["--auth-password", CANARY],
+            &["--auth-password-file", "/pw"],
+            &[
+                "--auth-user",
+                "a",
+                "--auth-password",
+                CANARY,
+                "--auth-password-file",
+                "/pw",
+            ],
+        ] {
+            let err = load(args).unwrap_err();
+            assert!(matches!(err, ConfigError::Auth(_)), "{err:?}");
+            assert!(!format!("{err:?} {err}").contains(CANARY));
+        }
+    }
+
+    #[test]
+    fn the_inbound_password_is_never_shown() {
+        let _env = EnvGuard::new(&[]);
+        let args = ["--auth-user", "alice", "--auth-password", CANARY];
+        let input = cli(&args);
+        assert!(!format!("{input:?}").contains(CANARY));
+        let cfg = load(&args).unwrap();
+        let shown = format!(
+            "{cfg:?} {} {:?} {:?}",
+            cfg.summary(),
+            cfg.notices(),
+            cfg.inline_secret_warnings()
+        );
+        assert!(!shown.contains(CANARY), "{shown}");
+        assert!(cfg.summary().contains(" auth=on "), "{}", cfg.summary());
+        assert!(load(&[]).unwrap().summary().contains(" auth=off "));
+
+        let text = format!("[auth]\nusername = \"a\"\npassword = \"{CANARY}\"\n");
+        let file = FileConfig::from_toml_str(&text, Path::new("x.toml")).unwrap();
+        assert!(!format!("{file:?}").contains(CANARY));
+    }
+
+    #[test]
+    fn non_loopback_notice_depends_on_authentication() {
+        let _env = EnvGuard::new(&[]);
+        let args = [
+            "--bind",
+            "0.0.0.0",
+            "--auth-user",
+            "a",
+            "--auth-password-file",
+            "/pw",
+        ];
+        let notices = load(&args).unwrap().notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("in clear text"), "{notices:?}");
+        assert!(!notices[0].contains("NO authentication"), "{notices:?}");
+    }
+
+    #[test]
+    fn block_private_adds_block_rules() {
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().block_private);
+        let private = private_network_rules();
+        let cfg = load(&["--block-private"]).unwrap();
+        assert_eq!(
+            cfg.forward_filter(),
+            Some(HostFilter::Block(private.clone()))
+        );
+        assert!(cfg.notices().is_empty());
+
+        let cfg = load(&["--block-private", "--block", "a.test"]).unwrap();
+        let block = [rules(&["a.test"]), private.clone()].concat();
+        assert_eq!(cfg.forward_filter(), Some(HostFilter::Block(block)));
+
+        // `--allow` holds exceptions, as next to `--block`, and a notice says so.
+        for extra in [&[][..], &["--block-list", "/x.txt"]] {
+            let args = [&["--block-private", "--allow", "10.0.0.5"], extra].concat();
+            let cfg = load(&args).unwrap();
+            let expected = HostFilter::BlockExcept {
+                block: private.clone(),
+                allow: rules(&["10.0.0.5"]),
+            };
+            assert_eq!(cfg.forward_filter(), Some(expected));
+            let notices = cfg.notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("with --block-private, --allow rules are exceptions"));
+        }
+
+        let path = temp_file("block_private = true\n");
+        let config = ["--config", path.to_str().unwrap()];
+        assert!(load(&config).unwrap().block_private);
+        fs::write(&path, "block_private = false\n").unwrap();
+        assert!(!load(&config).unwrap().block_private);
+        assert!(
+            load(&[&config[..], &["--block-private"]].concat())
+                .unwrap()
+                .block_private
+        );
+        fs::remove_file(path).ok();
+        drop(env);
+
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SSH_BLOCK_PRIVATE", "true")]);
+        assert!(load(&[]).unwrap().block_private);
+    }
+
+    #[test]
+    fn allow_missing_block_list_flag_env_and_toml() {
+        let env = EnvGuard::new(&[]);
+        assert!(!load(&[]).unwrap().allow_missing_block_list);
+        assert!(
+            load(&["--allow-missing-block-list"])
+                .unwrap()
+                .allow_missing_block_list
+        );
+        let path = temp_file("allow_missing_block_list = true\n");
+        let cfg = load(&["--config", path.to_str().unwrap()]).unwrap();
+        assert!(cfg.allow_missing_block_list);
+        fs::remove_file(path).ok();
+
+        let args = [
+            "--allow-missing-block-list",
+            "--block-list",
+            "/x",
+            "--allow",
+            "a.test",
+        ];
+        let notices = load(&args).unwrap().notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("they stay an allowlist until"),
+            "{notices:?}"
+        );
+        drop(env);
+
+        let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SSH_ALLOW_MISSING_BLOCK_LIST", "1")]);
+        assert!(load(&[]).unwrap().allow_missing_block_list);
+    }
+
+    #[test]
+    fn inline_secrets_are_reported_with_their_place() {
+        let _env = EnvGuard::new(&[]);
+        let cfg = load(&[
+            "--auth-user",
+            "a",
+            "--auth-password",
+            CANARY,
+            "--mitm-ca-passphrase",
+            CANARY,
+        ])
+        .unwrap();
+        let expect = |place: &str| {
+            ["auth.password", "mitm.ca_passphrase"]
+                .map(|key| format!("WARN: {}", inline_secret_warning(place, key)))
+        };
+        assert_eq!(cfg.inline_secret_warnings(), expect("the command line"));
+
+        let path = temp_file(&format!(
+            "[auth]\nusername = \"a\"\npassword = \"{CANARY}\"\n\
+             [mitm]\nca_passphrase = \"{CANARY}\"\n"
+        ));
+        let cfg = load(&["--config", path.to_str().unwrap()]).unwrap();
+        assert_eq!(cfg.inline_secret_warnings(), expect("the config file"));
+        fs::remove_file(path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_open_to_others_are_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = || temp_file("http_port = 3128\n");
+        let paths: [PathBuf; 8] = std::array::from_fn(|_| file());
+        let [config, password, passphrase, key, p12, identity, login, jump] = paths.clone();
+        let chmod = |mode| {
+            for path in &paths {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let mut cfg = Config {
+            config_path: Some(config),
+            mitm_ca_passphrase_file: Some(passphrase),
+            mitm_ca_key: Some(key),
+            mitm_ca_p12: Some(p12),
+            ssh_identity: Some(identity),
+            ssh_password_file: Some(login),
+            ssh_jump_password_files: vec![JumpPasswordFile {
+                host: "jump.test".into(),
+                path: jump,
+            }],
+            file_secrets: vec!["auth.password".into()],
+            ..Config::default()
+        };
+        cfg.auth.password_file = Some(password);
+        let labels = [
+            "--config",
+            "auth.password_file",
+            "mitm.ca_passphrase_file",
+            "mitm.ca_key",
+            "mitm.ca_p12",
+            "--ssh-identity",
+            "--ssh-password-file",
+            "--ssh-jump-password-file",
+        ];
+
+        chmod(0o640);
+        let warnings = cfg.secret_file_warnings();
+        assert_eq!(warnings.len(), labels.len(), "{warnings:?}");
+        for ((warning, label), path) in warnings.iter().zip(labels).zip(&paths) {
+            let start = format!("WARN: {label} {} is accessible", path.display());
+            assert!(warning.starts_with(&start), "{warning}");
+        }
+        // Without a secret in it, the config file may be open.
+        cfg.file_secrets.clear();
+        assert_eq!(cfg.secret_file_warnings(), warnings[1..]);
+
+        chmod(0o600);
+        cfg.file_secrets = vec!["auth.password".into()];
+        assert!(cfg.secret_file_warnings().is_empty());
+        for path in &paths {
+            fs::remove_file(path).ok();
+        }
+    }
+
+    #[test]
+    fn reverse_notice_depends_on_authentication() {
+        let _env = EnvGuard::new(&[]);
+        let notices = load(&[
+            "--reverse-bind",
+            "0.0.0.0",
+            "--reverse-http-port",
+            "8888",
+            "--auth-user",
+            "a",
+            "--auth-password-file",
+            "/pw",
+        ])
+        .unwrap()
+        .notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("reverse proxy"), "{notices:?}");
+        assert!(notices[0].contains("in clear text"), "{notices:?}");
+        assert!(!notices[0].contains("NO authentication"), "{notices:?}");
+    }
+
+    #[test]
+    fn reverse_block_settings_flag_env_and_toml() {
+        let env = EnvGuard::new(&[]);
+        let cfg = load(&["--block-private", "--block-list", "/x"]).unwrap();
+        assert_eq!(cfg.reverse_filter(), None, "forward settings only");
+        assert!(cfg.reverse_block_lists.is_empty());
+
+        let private = private_network_rules();
+        let cfg = load(&["--reverse-block-private"]).unwrap();
+        assert_eq!(cfg.forward_filter(), None, "reverse settings only");
+        assert_eq!(
+            cfg.reverse_filter(),
+            Some(HostFilter::Block(private.clone()))
+        );
+        let cfg = load(&[
+            "--reverse-block-private",
+            "--reverse-block",
+            "a.test",
+            "--reverse-allow",
+            "10.0.0.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.reverse_filter(),
+            Some(HostFilter::BlockExcept {
+                block: [rules(&["a.test"]), private].concat(),
+                allow: rules(&["10.0.0.5"]),
+            })
+        );
+
+        let path = temp_file("[reverse]\nblock_private = true\nblock_lists = [\"/file\"]\n");
+        let config = ["--config", path.to_str().unwrap()];
+        let cfg = load(&config).unwrap();
+        assert!(cfg.reverse_block_private);
+        assert_eq!(cfg.reverse_block_lists, [PathBuf::from("/file")]);
+        drop(env);
+
+        let _env = EnvGuard::new(&[
+            ("RUSTY_CONDUIT_SSH_REVERSE_BLOCK_LIST", "/env1,/env2"),
+            ("RUSTY_CONDUIT_SSH_REVERSE_BLOCK_PRIVATE", "true"),
+        ]);
+        let cfg = load(&config).unwrap();
+        assert_eq!(cfg.reverse_block_lists.len(), 2);
+        assert!(load(&[]).unwrap().reverse_block_private);
+        let cfg = load(&["--reverse-block-list", "/cli"]).unwrap();
+        assert_eq!(cfg.reverse_block_lists, [PathBuf::from("/cli")]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn reverse_block_list_notices_and_summary() {
+        let _env = EnvGuard::new(&[]);
+        let list = ["--reverse-block-list", "/a.txt"];
+        let notices = load(&list).unwrap().notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].starts_with("NOTICE: --reverse-block-list has no effect"));
+
+        let on = ["--reverse-http-port", "8888", "--reverse-allow", "a.test"];
+        let cfg = load(&[&on[..], &list].concat()).unwrap();
+        let notices = cfg.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("--reverse-allow rules are exceptions to the blocklists"),
+            "{notices:?}"
+        );
+        assert!(cfg.summary().ends_with(" reverse_blocklists=1"));
+        let notices = load(&[&on[..], &["--reverse-block-private"]].concat())
+            .unwrap()
+            .notices();
+        assert!(
+            notices[0].contains("with --reverse-block-private, --reverse-allow rules"),
+            "{notices:?}"
+        );
+        assert!(load(&on).unwrap().notices().is_empty());
+
+        let many = vec!["/x"; MAX_LISTS + 1].join(",");
+        let err = load(&["--reverse-block-list", &many]).unwrap_err();
+        assert!(matches!(err, ConfigError::ReverseBlockLists(_)), "{err:?}");
+    }
+
+    /// With `allow_missing_block_list`, `allow` is an allowlist until every file has loaded.
+    #[test]
+    fn allow_stays_an_allowlist_while_a_list_is_missing() {
+        let _env = EnvGuard::new(&[]);
+        let logger = crate::test_support::quiet_logger();
+        let good = temp_file("ads.invalid\n");
+        let cfg = Config {
+            allow: rules(&["a.test"]),
+            reverse_allow: rules(&["b.test"]),
+            allow_missing_block_list: true,
+            ..Config::default()
+        };
+        let filters = |paths: &[PathBuf]| {
+            let files = BlocklistFiles::load(paths, &logger).unwrap();
+            (
+                cfg.forward_filter_with(Some(&files)),
+                cfg.reverse_filter_with(Some(&files)),
+            )
+        };
+        assert_eq!(filters(std::slice::from_ref(&good)), (None, None));
+        assert_eq!(
+            filters(&[good.clone(), "/nonexistent/list.txt".into()]),
+            (
+                Some(HostFilter::Allow(rules(&["a.test"]))),
+                Some(HostFilter::Allow(rules(&["b.test"])))
+            )
+        );
+        fs::remove_file(good).ok();
     }
 }

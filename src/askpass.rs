@@ -2,10 +2,11 @@
 //! `--ssh-jump-password-file`).
 //!
 //! OpenSSH only takes a password from a terminal or from the program in `SSH_ASKPASS`. The
-//! supervisor points `SSH_ASKPASS` at this same binary and passes the paths of the password
-//! files in the environment. `ssh` then runs the binary once per prompt, and
-//! `answer_if_askpass` prints the password instead of starting the proxy. The password itself
-//! is never in an argument, an environment variable, or a log.
+//! supervisor points `SSH_ASKPASS` at this same binary. Which password file is for which host is in
+//! a private `LoginFile`, and only the path of that file is in the environment. `ssh` then runs
+//! the binary once per prompt, and `answer_if_askpass` prints the password instead of starting the
+//! proxy. The password itself is never in an argument, an environment variable, that file, or a
+//! log.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,9 +17,11 @@ use zeroize::Zeroizing;
 /// The largest password file that is read.
 const MAX_PASSWORD_FILE: usize = 64 * 1024;
 
-/// The [`Askpass::logins`], one `name<TAB>path` per line with an empty name for `None`. Its
-/// presence is what turns this binary into the helper.
-const ENV_LOGINS: &str = "RUSTY_CONDUIT_SSH_ASKPASS_LOGINS";
+/// The largest [`LoginFile`] that is read.
+const MAX_LOGIN_FILE: u64 = 1024 * 1024;
+
+/// The path of the [`LoginFile`]. Its presence is what turns this binary into the helper.
+const ENV_FILE: &str = "RUSTY_CONDUIT_SSH_ASKPASS_FILE";
 
 /// The [`new_nonce`] of the `ssh` attempt, which starts every [`answered_line`] and
 /// [`unanswered_line`].
@@ -26,6 +29,10 @@ const ENV_NONCE: &str = "RUSTY_CONDUIT_SSH_ASKPASS_NONCE";
 
 const ANSWERED: &str = "rusty-conduit-ssh-askpass: password sent";
 const UNANSWERED: &str = "rusty-conduit-ssh-askpass: prompt not answered";
+
+/// The first line of a [`LoginFile`] with [`Askpass::allow_kbd_interactive`].
+const KBD_ALLOWED: &str = "kbd-interactive allowed";
+const KBD_REFUSED: &str = "kbd-interactive refused";
 
 /// A fresh random value for one `ssh` attempt. `ssh` prints the server's banner to the same
 /// stderr as the helper's lines, and a server that does not know the nonce cannot fake them.
@@ -53,6 +60,9 @@ pub struct Askpass {
     /// The program `ssh` runs for each prompt: this binary.
     pub program: PathBuf,
     pub logins: Vec<Login>,
+    /// Also answer a password prompt that the server wrote (`--ssh-allow-kbd-interactive`). `ssh`
+    /// does not pass `KbdInteractiveAuthentication=no` on to jump hosts, so the helper checks too.
+    pub allow_kbd_interactive: bool,
 }
 
 /// One password file and the prompts it answers.
@@ -67,24 +77,122 @@ pub struct Login {
 
 impl Askpass {
     /// Make `ssh` ask this binary. `force` also skips the terminal.
-    pub(crate) fn apply(&self, command: &mut tokio::process::Command, nonce: &str) {
-        let logins: Vec<String> = self
-            .logins
-            .iter()
-            .map(|login| {
-                let name = login.name.as_deref().unwrap_or_default();
-                format!("{name}\t{}", login.password_file.display())
-            })
-            .collect();
+    pub(crate) fn apply(
+        &self,
+        command: &mut tokio::process::Command,
+        file: &LoginFile,
+        nonce: &str,
+    ) {
         command
             .env("SSH_ASKPASS", &self.program)
             .env("SSH_ASKPASS_REQUIRE", "force")
-            .env(ENV_LOGINS, logins.join("\n"))
+            .env(ENV_FILE, file.path())
             .env(ENV_NONCE, nonce);
+    }
+
+    /// What a [`LoginFile`] holds: whether keyboard-interactive prompts are allowed, and then one
+    /// `name<TAB>path` per line, with an empty name for `None`.
+    fn to_text(&self) -> String {
+        let mut text = String::from(if self.allow_kbd_interactive {
+            KBD_ALLOWED
+        } else {
+            KBD_REFUSED
+        });
+        for login in &self.logins {
+            let name = login.name.as_deref().unwrap_or_default();
+            text += &format!("\n{name}\t{}", login.password_file.display());
+        }
+        text
     }
 }
 
-/// Check a password file and that its path survives [`ENV_LOGINS`].
+/// The [`Askpass`] settings for one `ssh` attempt, in a file that only this user can read, within a
+/// directory of its own. Dropping it deletes both.
+#[derive(Debug)]
+pub(crate) struct LoginFile {
+    dir: PathBuf,
+}
+
+impl LoginFile {
+    pub(crate) fn create(askpass: &Askpass) -> Result<Self, String> {
+        let temp = std::env::temp_dir();
+        Self::create_in(&temp, askpass).or_else(|e| {
+            // In a container with a read-only file system, only this one can be written.
+            let memory = Path::new("/dev/shm");
+            if cfg!(target_os = "linux") && memory.is_dir() {
+                Self::create_in(memory, askpass).map_err(|other| format!("{e}; {other}"))
+            } else {
+                Err(e)
+            }
+        })
+    }
+
+    fn create_in(parent: &Path, askpass: &Askpass) -> Result<Self, String> {
+        let dir = parent.join(format!("rusty-conduit-ssh-{}", new_nonce()?));
+        let shown = parent.display();
+        let fail =
+            |e| format!("cannot write the private file for the SSH password login in {shown}: {e}");
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        let mut options = std::fs::OpenOptions::new();
+        // Both fail if something is there already.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder.create(&dir).map_err(fail)?;
+        let file = Self { dir: dir.clone() };
+        options
+            .open(file.path())
+            .and_then(|mut f| f.write_all(askpass.to_text().as_bytes()))
+            .map_err(fail)?;
+        Ok(file)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.join("logins")
+    }
+}
+
+impl Drop for LoginFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Read a [`LoginFile`], which must be as [`LoginFile::create`] made it.
+fn read_login_file(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let cannot_read = |e| format!("cannot read {shown}: {e}");
+    let check = |metadata: std::fs::Metadata| {
+        if !metadata.is_file() {
+            return Err(format!("{shown} is not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o7777;
+            if mode != 0o600 {
+                return Err(format!("{shown} has mode {mode:o} instead of 600"));
+            }
+        }
+        Ok(())
+    };
+    // Before opening, for links and FIFOs; and again on what was opened.
+    check(std::fs::symlink_metadata(path).map_err(cannot_read)?)?;
+    let file = std::fs::File::open(path).map_err(cannot_read)?;
+    check(file.metadata().map_err(cannot_read)?)?;
+    let mut text = String::new();
+    file.take(MAX_LOGIN_FILE)
+        .read_to_string(&mut text)
+        .map_err(cannot_read)?;
+    Ok(text)
+}
+
+/// Check a password file and that its path survives a [`LoginFile`].
 pub(crate) fn check_password_file(path: &Path) -> Result<(), String> {
     if path.to_str().is_none_or(|p| p.contains('\n')) {
         return Err(format!(
@@ -142,13 +250,14 @@ pub(crate) fn read_password(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 /// Answer one `ssh` prompt if `ssh` started this process as its askpass program. `None` means
 /// a normal start.
 pub(crate) fn answer_if_askpass() -> Option<ExitCode> {
-    let logins = std::env::var_os(ENV_LOGINS)?;
+    let file = std::env::var_os(ENV_FILE)?;
     let nonce = std::env::var(ENV_NONCE).unwrap_or_default();
     let prompt = std::env::args_os()
         .nth(1)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Some(match answer(&logins.to_string_lossy(), &nonce, &prompt) {
+    let answered = read_login_file(Path::new(&file)).and_then(|t| answer(&t, &nonce, &prompt));
+    Some(match answered {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rusty-conduit-ssh: {e}\n{}", unanswered_line(&nonce));
@@ -157,10 +266,19 @@ pub(crate) fn answer_if_askpass() -> Option<ExitCode> {
     })
 }
 
-fn answer(logins: &str, nonce: &str, prompt: &str) -> Result<(), String> {
+/// `settings` is the text of the [`LoginFile`].
+fn answer(settings: &str, nonce: &str, prompt: &str) -> Result<(), String> {
+    let (kbd, logins) = settings.split_once('\n').unwrap_or((settings, ""));
     if !is_password_prompt(prompt) {
         return Err(format!(
             "SSH password files answer only password prompts, not: {}",
+            prompt.trim()
+        ));
+    }
+    if kbd != KBD_ALLOWED && !is_from_ssh(prompt) {
+        return Err(format!(
+            "the server asks for the password with keyboard-interactive login, which needs \
+             --ssh-allow-kbd-interactive: {}",
             prompt.trim()
         ));
     }
@@ -186,7 +304,7 @@ fn password_file_for<'a>(logins: &'a str, prompt: &str) -> Option<&'a Path> {
 /// Whether `prompt` asks for the login password, and not for a key passphrase, a security key
 /// PIN, a host key confirmation, a one-time code, or a new password after the old one expired
 /// (PAM asks for a "New UNIX password", for example).
-fn is_password_prompt(prompt: &str) -> bool {
+pub(crate) fn is_password_prompt(prompt: &str) -> bool {
     let text = prompt.to_ascii_lowercase();
     // `ssh` puts "(user@host) " before prompts written by the server.
     let text = match text.strip_prefix('(').and_then(|t| t.split_once(") ")) {
@@ -204,6 +322,13 @@ fn is_password_prompt(prompt: &str) -> bool {
         ]
         .iter()
         .any(|other| text.contains(other))
+}
+
+/// Whether `prompt` is the one `ssh` itself writes for password login, "user@host's password: ".
+/// All others come from the server, by keyboard-interactive login; `ssh` puts "(user@host) " before
+/// those.
+fn is_from_ssh(prompt: &str) -> bool {
+    !prompt.starts_with('(') && prompt.trim_end().ends_with("'s password:")
 }
 
 /// Whether `ssh` marked `prompt` as coming from `name` (`user@host`): either its own
@@ -263,6 +388,103 @@ mod tests {
         ] {
             assert!(!is_password_prompt(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn prompts_of_the_server_are_told_from_those_of_ssh() {
+        assert!(is_from_ssh("alice@example.test's password: "));
+        for prompt in [
+            "(alice@example.test) Password: ",
+            "(alice@example.test) alice@example.test's password: ",
+            "Password: ",
+            "alice@example.test's password: again? ",
+        ] {
+            assert!(!is_from_ssh(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn keyboard_interactive_prompts_need_permission() {
+        let mut askpass = Askpass {
+            program: "/bin/ssh".into(),
+            logins: vec![Login {
+                name: None,
+                password_file: "/nonexistent/password".into(),
+            }],
+            allow_kbd_interactive: false,
+        };
+        let prompt = "(alice@example.test) Password: ";
+        let err = answer(&askpass.to_text(), "", prompt).unwrap_err();
+        assert!(err.contains("--ssh-allow-kbd-interactive"), "{err}");
+        // These get as far as reading the password.
+        let passes = |askpass: &Askpass, prompt| {
+            let err = answer(&askpass.to_text(), "", prompt).unwrap_err();
+            assert!(err.starts_with("cannot read SSH password file"), "{err}");
+        };
+        passes(&askpass, "alice@example.test's password: ");
+        askpass.allow_kbd_interactive = true;
+        passes(&askpass, prompt);
+        // A damaged file allows nothing.
+        assert!(answer("", "", prompt).is_err());
+        assert!(answer("\t/nonexistent/password", "", "a@b's password: ")
+            .unwrap_err()
+            .starts_with("no SSH password file"));
+    }
+
+    #[test]
+    fn login_file_is_private_and_deleted() {
+        let askpass = Askpass {
+            program: "/bin/ssh".into(),
+            logins: vec![
+                Login {
+                    name: Some("bob@jump.test".into()),
+                    password_file: "/pw/jump".into(),
+                },
+                Login {
+                    name: None,
+                    password_file: "/pw/target".into(),
+                },
+            ],
+            allow_kbd_interactive: false,
+        };
+        let file = LoginFile::create(&askpass).unwrap();
+        let other = LoginFile::create(&askpass).unwrap();
+        assert_ne!(file.dir, other.dir);
+        let text = read_login_file(&file.path()).unwrap();
+        assert_eq!(
+            text,
+            "kbd-interactive refused\nbob@jump.test\t/pw/jump\n\t/pw/target"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = |path: &Path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                metadata.permissions().mode() & 0o7777
+            };
+            assert_eq!(mode(&file.dir), 0o700);
+            assert_eq!(mode(&file.path()), 0o600);
+
+            let link = file.dir.join("link");
+            symlink(file.path(), &link).unwrap();
+            let err = read_login_file(&link).unwrap_err();
+            assert!(err.ends_with("is not a regular file"), "{err}");
+            for mode in [0o640, 0o604, 0o700, 0o400] {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(file.path(), permissions).unwrap();
+                let err = read_login_file(&file.path()).unwrap_err();
+                assert!(err.ends_with("instead of 600"), "{err}");
+            }
+        }
+        assert!(read_login_file(&file.dir).is_err());
+        let missing = Path::new("/nonexistent");
+        let err = LoginFile::create_in(missing, &askpass).unwrap_err();
+        assert!(err.contains(" in /nonexistent: "), "{err}");
+
+        let dir = file.dir.clone();
+        drop(file);
+        assert!(!dir.exists());
+        assert!(other.path().exists());
     }
 
     #[test]

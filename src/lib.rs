@@ -2,16 +2,24 @@
 //!
 //! The protocol front end (listeners, mux, HTTP/HTTPS, SOCKS4/4a/5, MITM, filter, logging)
 //! is `rusty-conduit-engine`, re-exported here under the historical module paths. This
-//! crate keeps the CLI/TOML layer ([`config`]), the `ssh` supervisor ([`ssh`]), the tunnel
-//! dialer ([`net::Socks5UpstreamDialer`], registered as the API-only `external` engine
-//! profile [`TUNNEL_PROFILE`] that every forward connection routes to), and the reverse
-//! proxy ([`reverse`]: a second engine server with direct egress, exposed via `ssh -R`).
+//! crate keeps the CLI/TOML layer ([`config`]), the two SSH clients (the built-in
+//! [`russh_tunnel`], and the supervisor of the system `ssh` in [`ssh`]), their tunnel dialers
+//! ([`russh_tunnel::RusshDialer`] and [`net::Socks5UpstreamDialer`], registered as the API-only
+//! `external` engine profile [`TUNNEL_PROFILE`] that every forward connection routes to), and the
+//! reverse proxy ([`reverse`]: a second engine server with direct egress, exposed on the SSH
+//! target).
 
 pub mod askpass;
 pub mod config;
+mod listener_owner;
+#[cfg(all(test, unix))]
+#[allow(dead_code)]
+#[path = "../tests/common/mock_ssh.rs"]
+mod mock_ssh;
 pub mod net;
 mod parent_death;
 pub mod reverse;
+pub mod russh_tunnel;
 pub mod ssh;
 #[cfg(test)]
 mod test_support;
@@ -25,28 +33,33 @@ pub use server::EngineHandlers;
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rusty_conduit_engine::blocklist::{BlocklistError, BlocklistPolicy};
+use rusty_conduit_engine::auth::InboundAuth;
+use rusty_conduit_engine::blocklist::BlocklistPolicy;
 use rusty_conduit_engine::cli_support::blocklists::{
-    check_files, BlocklistFiles, REFRESH_INTERVAL,
+    check_files, BlocklistFiles, BlocklistLoadError, REFRESH_INTERVAL,
 };
 use tokio_util::sync::CancellationToken;
 
 use config::{CliInput, Command, Config};
+use filter::FilterRule;
 use http::{ErrorPageTemplate, HttpProxy};
 use logging::{AccessLogConfig, AccessLogger, LogLevel, Logger, ProxyDirection};
 use mitm::{MitmOptions, MitmState};
 use net::{Socks5UpstreamDialer, UpstreamDialer, DEFAULT_CONNECT_TIMEOUT};
-use reverse::ReverseProxy;
+use reverse::{ReverseInputs, ReverseProxy};
 use routing::{
     OneOrMany, ProfileConfig, ProfileType, RoutingConfig, RoutingInput, RoutingSetupError,
     RoutingState, SharedRouting,
 };
+use russh_tunnel::{RusshDialer, RusshHandle, RusshSupervisor, RusshTunnelConfig};
 use server::{ProtocolHandlers, Server};
 use socks::SocksProxy;
-use ssh::{SshHandle, SshSupervisor, SshTunnelConfig};
+use ssh::{SshError, SshHandle, SshSupervisor, SshTunnelConfig};
 use upstream::DialerOptions;
 
 /// Exit code used for `FATAL` startup errors.
@@ -68,17 +81,52 @@ pub fn access_log_config(cfg: &Config) -> AccessLogConfig {
     .with_routing_fields(false)
 }
 
-/// Read the `--block-list` files of the forward proxy, or `None` without any. A missing or bad
-/// file is only logged. Does not start the task that re-reads changed files
-/// ([`BlocklistFiles::spawn_refresh`]).
+/// Read the `--block-list` files of the forward proxy, or `None` without any.
+///
+/// A missing or otherwise unusable file is an error, because its list would block nothing. With
+/// `allow_missing_block_list` it is only logged. Does not start the task that re-reads changed
+/// files ([`BlocklistFiles::spawn_refresh`]).
 pub fn load_block_lists(
     cfg: &Config,
     logger: &Logger,
-) -> Result<Option<Arc<BlocklistFiles>>, BlocklistError> {
-    if cfg.block_lists.is_empty() {
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistLoadError> {
+    load_lists(&cfg.block_lists, cfg.allow_missing_block_list, logger)
+}
+
+/// Like [`load_block_lists`], for the `--reverse-block-list` files of the reverse proxy.
+pub fn load_reverse_block_lists(
+    cfg: &Config,
+    logger: &Logger,
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistLoadError> {
+    load_lists(
+        &cfg.reverse_block_lists,
+        cfg.allow_missing_block_list,
+        logger,
+    )
+}
+
+fn load_lists(
+    paths: &[PathBuf],
+    allow_missing: bool,
+    logger: &Logger,
+) -> Result<Option<Arc<BlocklistFiles>>, BlocklistLoadError> {
+    if paths.is_empty() {
         return Ok(None);
     }
-    BlocklistFiles::load(&cfg.block_lists, logger).map(Some)
+    let files = if allow_missing {
+        BlocklistFiles::load(paths, logger)?
+    } else {
+        BlocklistFiles::load_strict(paths, logger)?
+    };
+    Ok(Some(files))
+}
+
+/// The engine policy for loaded list files, with `exceptions` as the hosts they never block.
+pub(crate) fn blocklist_policy(
+    files: &BlocklistFiles,
+    exceptions: &[FilterRule],
+) -> BlocklistPolicy {
+    BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(exceptions.to_vec())
 }
 
 /// Forward routing: every request goes to [`TUNNEL_PROFILE`] (served by `dialer`), with the
@@ -100,10 +148,8 @@ pub fn forward_routing(
         default: OneOrMany::One(TUNNEL_PROFILE.to_string()),
         ..RoutingConfig::default()
     };
-    input.filter = cfg.forward_filter();
-    input.blocklists = block_lists.map(|files| {
-        BlocklistPolicy::all(Arc::clone(files.lists())).with_exceptions(cfg.allow.clone())
-    });
+    input.filter = cfg.forward_filter_with(block_lists);
+    input.blocklists = block_lists.map(|files| blocklist_policy(files, &cfg.allow));
     input.mitm_enabled = cfg.mitm_enabled();
     input.listeners = Vec::new();
     input.keepalive = cfg.tcp_keepalive_settings();
@@ -113,6 +159,7 @@ pub fn forward_routing(
         DialerOptions::default().with_external(TUNNEL_PROFILE, dialer),
     )
 }
+
 /// Merge and validate configuration from parsed CLI/env input.
 ///
 /// On failure returns the error together with the best-known log level (the merged level if
@@ -125,7 +172,8 @@ pub fn load_config(cli: CliInput) -> Result<Config, (config::ConfigError, LogLev
     Ok(cfg)
 }
 
-/// Emit the startup banner, configuration summary, `INFO` notices, and MITM upstream-TLS warnings.
+/// Emit the startup banner, configuration summary, `INFO` notices, and warnings about MITM
+/// upstream TLS and exposed secrets.
 pub fn log_startup(cfg: &Config, logger: &Logger) {
     logger.info(format!(
         "rusty-conduit-ssh v{} starting",
@@ -135,9 +183,20 @@ pub fn log_startup(cfg: &Config, logger: &Logger) {
     for notice in cfg.notices() {
         logger.info(notice);
     }
-    for warning in cfg.mitm_tls_warnings() {
+    for warning in warnings(cfg, true) {
         logger.info(warning);
     }
+}
+
+/// The `WARN:` lines of startup and `validate`. `look_at_files` adds those about the permissions
+/// of secret files.
+fn warnings(cfg: &Config, look_at_files: bool) -> Vec<String> {
+    let mut out = cfg.mitm_tls_warnings();
+    out.extend(cfg.inline_secret_warnings());
+    if look_at_files {
+        out.extend(cfg.secret_file_warnings());
+    }
+    out
 }
 
 /// Connections the open-file limit must hold, and the flag(s) to name in the NOTICE.
@@ -182,14 +241,6 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     let (fd_connections, fd_flag) = fd_budget(&cfg);
     fdlimit::apply(&logger, fd_connections, fd_flag);
 
-    let mut tunnel_cfg = match SshTunnelConfig::from_config(&cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            logger.fatal(e);
-            logger.flush();
-            return ExitCode::from(EXIT_FATAL);
-        }
-    };
     let access = match AccessLogger::start(access_log_config(&cfg), logger.clone()).await {
         Ok(a) => a,
         Err(e) => {
@@ -201,86 +252,50 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
 
     // Fail on local problems before `ssh` starts, so a bad error page, CA, key, or SSH
     // config never costs a connection attempt (or a retry loop) against the SSH server.
-    let error_page = match cfg.error_page_template() {
-        Ok(t) => t,
-        Err(e) => {
-            logger.fatal(format!("config invalid: {e}"));
-            if let Err(e) = access.shutdown().await {
-                logger.error(format!("failed to flush access logs: {e}"));
-            }
-            logger.flush();
-            return ExitCode::from(EXIT_FATAL);
-        }
+    let Prepared {
+        error_page,
+        auth,
+        block_lists,
+        reverse_block_lists,
+        mitm,
+        mut tunnel,
+    } = match prepare(&cfg, &logger) {
+        Ok(prepared) => prepared,
+        Err(message) => return fail_startup(message, access, &logger).await,
     };
-    // Only the forward proxy uses the lists. The refresh task ends once this `Arc`, held until
-    // this function returns, is gone.
-    let block_lists = if cfg.forward_enabled() {
-        match load_block_lists(&cfg, &logger) {
-            Ok(files) => files,
-            Err(e) => {
-                let e = config::ConfigError::BlockLists(e);
-                logger.fatal(format!("config invalid: {e}"));
-                if let Err(e) = access.shutdown().await {
-                    logger.error(format!("failed to flush access logs: {e}"));
-                }
-                logger.flush();
-                return ExitCode::from(EXIT_FATAL);
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(files) = &block_lists {
+    // The refresh tasks end once these `Arc`s, held until this function returns, are gone.
+    for files in block_lists.iter().chain(&reverse_block_lists) {
         files.spawn_refresh(REFRESH_INTERVAL, logger.clone());
     }
-    // The same checks as `preflight_before_ssh`, but the MITM state is kept: it is built once
-    // here (before `ssh` starts, so a bad CA fails first) and shared by the reverse proxy and
-    // the forward engines instead of loading the CA again for each.
-    let mitm = match resolved_mitm_options(&cfg)
-        .and_then(|options| {
-            MitmState::from_options(&options).map_err(|e| format!("MITM setup failed: {e}"))
-        })
-        .and_then(|mitm| ssh::check_ssh_setup(&tunnel_cfg).map(|askpass| (mitm, askpass)))
-    {
-        Ok((mitm, askpass)) => {
-            tunnel_cfg.askpass = askpass;
-            mitm
-        }
-        Err(e) => {
-            logger.fatal(e);
-            if let Err(e) = access.shutdown().await {
-                logger.error(format!("failed to flush access logs: {e}"));
-            }
-            logger.flush();
-            return ExitCode::from(EXIT_FATAL);
-        }
-    };
     if let Some(m) = &mitm {
         m.cache.set_logger(logger.clone());
     }
 
     // Bound before `ssh` starts so the `-R` targets are known and survive reconnects.
-    let reverse =
-        match ReverseProxy::start(&cfg, mitm.as_ref(), &access, &logger, &error_page).await {
-            Ok(reverse) => reverse,
-            Err(message) => {
-                logger.fatal(message);
-                if let Err(e) = access.shutdown().await {
-                    logger.error(format!("failed to flush access logs: {e}"));
-                }
-                logger.flush();
-                return ExitCode::from(EXIT_FATAL);
-            }
-        };
+    let reverse = match ReverseProxy::start(
+        &cfg,
+        ReverseInputs {
+            auth: auth.clone(),
+            mitm: mitm.as_ref(),
+            error_page: &error_page,
+            block_lists: reverse_block_lists.as_deref(),
+        },
+        &access,
+        &logger,
+    )
+    .await
+    {
+        Ok(reverse) => reverse,
+        Err(message) => return fail_startup(message, access, &logger).await,
+    };
     if let Some(reverse) = &reverse {
-        tunnel_cfg.reverse_forwards = reverse.forwards().to_vec();
+        tunnel.set_reverse_forwards(reverse.forwards().to_vec());
     }
 
     // Deliberately separate tokens: a signal must not stop `ssh` until the server has drained,
     // so only the supervisor cancels `tunnel_lost`, and only signals cancel `interrupted`.
     let tunnel_lost = CancellationToken::new();
-    let (ssh, tunnel_state) = SshSupervisor::spawn(tunnel_cfg, logger.clone(), tunnel_lost.clone());
-    let dialer: Arc<dyn UpstreamDialer> = Arc::new(Socks5UpstreamDialer::new(tunnel_state));
+    let (ssh, dialer) = tunnel.spawn(&logger, &tunnel_lost);
 
     let outcome = serve(
         &cfg,
@@ -289,6 +304,7 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
         &ssh,
         ForwardInputs {
             dialer,
+            auth,
             error_page: &error_page,
             mitm: mitm.as_ref(),
             block_lists: block_lists.as_deref(),
@@ -324,10 +340,151 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     code
 }
 
-/// What the forward engines are built from: the tunnel dialer, the loaded error page, the MITM
-/// state built once at startup (shared with the reverse proxy), and the loaded blocklist files.
+/// Everything startup reads from files before `ssh` starts.
+struct Prepared {
+    error_page: ErrorPageTemplate,
+    /// Required from the clients of both proxies.
+    auth: Option<InboundAuth>,
+    /// `None` also when the forward proxy is disabled.
+    block_lists: Option<Arc<BlocklistFiles>>,
+    /// `None` also when the reverse proxy is disabled.
+    reverse_block_lists: Option<Arc<BlocklistFiles>>,
+    /// Built once and shared by both proxies instead of loading the CA for each.
+    mitm: Option<MitmState>,
+    tunnel: TunnelConfig,
+}
+
+/// The settings of the SSH client that runs the tunnel (`--ssh-backend`).
+enum TunnelConfig {
+    Openssh(Box<SshTunnelConfig>),
+    Russh(RusshTunnelConfig),
+}
+
+impl TunnelConfig {
+    fn set_reverse_forwards(&mut self, forwards: Vec<ssh::ReverseForward>) {
+        match self {
+            Self::Openssh(cfg) => cfg.reverse_forwards = forwards,
+            Self::Russh(cfg) => cfg.reverse_forwards = forwards,
+        }
+    }
+
+    /// Start the tunnel, and return its handle and the dialer that uses it.
+    fn spawn(
+        self,
+        logger: &Logger,
+        tunnel_lost: &CancellationToken,
+    ) -> (TunnelHandle, Arc<dyn UpstreamDialer>) {
+        match self {
+            Self::Openssh(cfg) => {
+                let (handle, state) =
+                    SshSupervisor::spawn(*cfg, logger.clone(), tunnel_lost.clone());
+                (
+                    TunnelHandle::Openssh(handle),
+                    Arc::new(Socks5UpstreamDialer::new(state)),
+                )
+            }
+            Self::Russh(cfg) => {
+                let (handle, state) =
+                    RusshSupervisor::spawn(cfg, logger.clone(), tunnel_lost.clone());
+                (
+                    TunnelHandle::Russh(handle),
+                    Arc::new(RusshDialer::new(state)),
+                )
+            }
+        }
+    }
+}
+
+/// The running tunnel.
+enum TunnelHandle {
+    Openssh(SshHandle),
+    Russh(RusshHandle),
+}
+
+impl TunnelHandle {
+    async fn wait_ready(&self, timeout: Duration) -> Result<(), SshError> {
+        match self {
+            Self::Openssh(handle) => handle.wait_ready(timeout).await.map(|_| ()),
+            Self::Russh(handle) => handle.wait_ready(timeout).await,
+        }
+    }
+
+    /// Whether the tunnel was given up because connecting again cannot work.
+    fn login_failed(&self) -> bool {
+        match self {
+            Self::Openssh(handle) => handle.login_failed(),
+            Self::Russh(handle) => handle.login_failed(),
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Openssh(handle) => handle.shutdown().await,
+            Self::Russh(handle) => handle.shutdown().await,
+        }
+    }
+}
+
+/// The same checks as [`preflight_checks`], keeping what was loaded. An `Err` is a `FATAL`
+/// startup failure.
+fn prepare(cfg: &Config, logger: &Logger) -> Result<Prepared, String> {
+    let invalid = |e: &dyn std::fmt::Display| format!("config invalid: {e}");
+    let error_page = cfg.error_page_template().map_err(|e| invalid(&e))?;
+    let auth = cfg.auth.resolve().map_err(|e| invalid(&e))?;
+    let block_lists = if cfg.forward_enabled() {
+        load_block_lists(cfg, logger).map_err(|e| invalid(&format!("--block-list: {e}")))?
+    } else {
+        None
+    };
+    let reverse_block_lists = if cfg.reverse_enabled() {
+        load_reverse_block_lists(cfg, logger)
+            .map_err(|e| invalid(&format!("--reverse-block-list: {e}")))?
+    } else {
+        None
+    };
+    let mitm = MitmState::from_options(&resolved_mitm_options(cfg)?)
+        .map_err(|e| format!("MITM setup failed: {e}"))?;
+    let tunnel = if cfg.uses_russh() {
+        let tunnel = RusshTunnelConfig::from_config(cfg)?;
+        for line in russh_tunnel::check_setup(&tunnel, cfg.ssh_backend)? {
+            logger.info(line);
+        }
+        TunnelConfig::Russh(tunnel)
+    } else {
+        let mut tunnel = SshTunnelConfig::from_config(cfg).map_err(|e| e.to_string())?;
+        let setup = ssh::check_ssh_setup(&tunnel)?;
+        for line in setup.warnings {
+            logger.info(line);
+        }
+        tunnel.askpass = setup.askpass;
+        TunnelConfig::Openssh(Box::new(tunnel))
+    };
+    Ok(Prepared {
+        error_page,
+        auth,
+        block_lists,
+        reverse_block_lists,
+        mitm,
+        tunnel,
+    })
+}
+
+/// Report a `FATAL` startup failure and flush the logs.
+async fn fail_startup(message: String, access: AccessLogger, logger: &Logger) -> ExitCode {
+    logger.fatal(message);
+    if let Err(e) = access.shutdown().await {
+        logger.error(format!("failed to flush access logs: {e}"));
+    }
+    logger.flush();
+    ExitCode::from(EXIT_FATAL)
+}
+
+/// What the forward engines are built from: the tunnel dialer, the inbound credentials, the loaded
+/// error page, the MITM state built once at startup (shared with the reverse proxy), and the loaded
+/// blocklist files.
 struct ForwardInputs<'a> {
     dialer: Arc<dyn UpstreamDialer>,
+    auth: Option<InboundAuth>,
     error_page: &'a ErrorPageTemplate,
     mitm: Option<&'a MitmState>,
     block_lists: Option<&'a BlocklistFiles>,
@@ -339,7 +496,7 @@ async fn serve(
     cfg: &Config,
     logger: &Logger,
     access: &AccessLogger,
-    ssh: &SshHandle,
+    ssh: &TunnelHandle,
     forward: ForwardInputs<'_>,
     tunnel_lost: &CancellationToken,
     interrupted: &CancellationToken,
@@ -373,16 +530,20 @@ async fn serve(
     let access = access.clone().with_direction(ProxyDirection::Forward);
     let (http, socks) = build_engines_with(
         cfg,
+        forward.auth,
         mitm,
         &access,
         logger,
-        routing,
+        Arc::clone(&routing),
         forward.error_page.clone(),
     );
     let handlers: Arc<dyn ProtocolHandlers> = Arc::new(EngineHandlers::new(http, socks));
     let server = Server::from_options(&cfg.server_options(), handlers, logger.clone())
         .await
         .map_err(|e| e.to_string())?;
+    if let Some(guard) = routing.load().self_loop_guard() {
+        server.register_self_loop_guard(guard);
+    }
     // The leaf-certificate reaper runs only when MITM is enabled and stops on shutdown.
     let reaper = mitm.map(|m| {
         m.cache
@@ -412,14 +573,14 @@ async fn serve(
 }
 
 /// Build the forward HTTP and SOCKS engines, all dialing through `dialer` (see
-/// [`forward_routing`]) and logging with `direction=forward`, enabling HTTPS interception
-/// when `mitm` is present and the SOCKS web guard when additionally
+/// [`forward_routing`]) and logging with `direction=forward`, requiring the configured inbound
+/// credentials, enabling HTTPS interception when `mitm` is present and the SOCKS web guard when additionally
 /// `--socks-block-web` is set, and the `--error-page` template (or the built-in page) for
 /// proxy-generated HTTP errors. The `--block-list` files are read once and not refreshed.
 ///
 /// # Panics
 ///
-/// If the `--error-page` file cannot be read or the `--block-list` files are rejected (see
+/// If the `--error-page` file, the inbound password, or a `--block-list` file cannot be used (see
 /// [`load_block_lists`]); [`run`] reports those errors instead.
 pub fn build_engines(
     cfg: &Config,
@@ -428,20 +589,22 @@ pub fn build_engines(
     logger: &Logger,
     dialer: Arc<dyn UpstreamDialer>,
 ) -> (HttpProxy, SocksProxy) {
-    let block_lists = load_block_lists(cfg, logger).expect("valid --block-list files");
+    let block_lists = load_block_lists(cfg, logger).unwrap_or_else(|e| panic!("{e}"));
     let routing = forward_routing(cfg, dialer, block_lists.as_deref())
         .expect("the fixed single-profile forward routing always compiles")
         .shared();
     let access = access.clone().with_direction(ProxyDirection::Forward);
+    let auth = cfg.auth.resolve().unwrap_or_else(|e| panic!("{e}"));
     let error_page = cfg.error_page_template().unwrap_or_else(|e| panic!("{e}"));
-    build_engines_with(cfg, mitm, &access, logger, routing, error_page)
+    build_engines_with(cfg, auth, mitm, &access, logger, routing, error_page)
 }
 
 /// Build the HTTP and SOCKS engines over `routing`, logging through `access` (already tagged
-/// with its direction) in the rusty-conduit-ssh schema (no routing fields), with MITM, the
-/// SOCKS web guard, and the loaded `error_page` as for [`build_engines`].
+/// with its direction) in the rusty-conduit-ssh schema (no routing fields), with the resolved
+/// inbound credentials, MITM, the SOCKS web guard, and the loaded `error_page` as for [`build_engines`].
 pub(crate) fn build_engines_with(
     cfg: &Config,
+    auth: Option<InboundAuth>,
     mitm: Option<&MitmState>,
     access: &AccessLogger,
     logger: &Logger,
@@ -453,8 +616,15 @@ pub(crate) fn build_engines_with(
         logger.info(format!("custom error page enabled: {}", path.display()));
     }
     // Only proxy-generated errors use the template; upstream responses pass through untouched.
-    let engines =
+    let mut engines =
         EngineHandlers::from_routing(routing, access, logger.clone()).with_error_page(error_page);
+    if let Some(auth) = auth {
+        logger.info(format!(
+            "inbound authentication enabled: user {:?}; SOCKS4 clients are refused",
+            auth.username()
+        ));
+        engines = engines.with_auth(Some(auth));
+    }
     let mut http = engines.http_engine().clone();
     let mut socks = engines.socks_engine().clone();
     if let Some(m) = mitm {
@@ -486,54 +656,88 @@ fn resolved_mitm_options(cfg: &Config) -> Result<MitmOptions, String> {
     Ok(options)
 }
 
-/// The offline checks startup would fail on before launching `ssh` (see [`preflight`]):
-/// the MITM CA and the `ssh` setup. Nothing connects to the SSH server.
-pub fn preflight_before_ssh(cfg: &Config, tunnel: &SshTunnelConfig) -> Result<(), String> {
-    preflight::check_mitm(&resolved_mitm_options(cfg)?)?;
-    ssh::check_ssh_setup(tunnel).map(|_| ())
-}
-
-/// Every offline check startup would fail on: the access logs, the `--error-page` template, then
-/// [`preflight_before_ssh`]. It also fails on a missing or bad `--block-list` file, which startup
-/// only logs.
-pub fn preflight_checks(cfg: &Config) -> Result<(), String> {
-    let tunnel = SshTunnelConfig::from_config(cfg).map_err(|e| e.to_string())?;
+/// Every offline check startup would fail on: the access logs, the blocklist files, the
+/// `--error-page` template, the inbound password, the MITM CA, and the setup of the SSH client.
+/// Nothing connects to the SSH server. Returns the `WARN:` and `NOTICE:` lines about the SSH
+/// client.
+///
+/// With OpenSSH, only `run_ssh` starts the `ssh` program for the last part of them, as startup
+/// does. That runs whatever `--ssh-bin` and the SSH config name, so a configuration that is not
+/// trusted yet must be checked without it.
+pub fn preflight_checks(cfg: &Config, run_ssh: bool) -> Result<Vec<String>, String> {
     if let Some(path) = &cfg.http_access_log {
         preflight::check_log_path("--http-access-log", path)?;
     }
     if let Some(path) = &cfg.socks_log {
         preflight::check_log_path("--socks-log", path)?;
     }
-    let problems = check_files(&cfg.block_lists);
-    if !problems.is_empty() {
-        return Err(problems.join("; "));
+    if !cfg.allow_missing_block_list {
+        let problems = block_list_problems(cfg);
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
     }
     cfg.error_page_template()?;
-    preflight_before_ssh(cfg, &tunnel)
+    cfg.auth.resolve().map_err(|e| e.to_string())?;
+    preflight::check_mitm(&resolved_mitm_options(cfg)?)?;
+    if cfg.uses_russh() {
+        let tunnel = RusshTunnelConfig::from_config(cfg)?;
+        let mut lines = russh_tunnel::check_setup(&tunnel, cfg.ssh_backend)?;
+        if run_ssh {
+            lines.push(
+                "NOTICE: --check-ssh has no effect, because the built-in SSH client is in use"
+                    .to_owned(),
+            );
+        }
+        return Ok(lines);
+    }
+    let tunnel = SshTunnelConfig::from_config(cfg).map_err(|e| e.to_string())?;
+    if run_ssh {
+        return Ok(ssh::check_ssh_setup(&tunnel)?.warnings);
+    }
+    ssh::check_ssh_files(&tunnel)?;
+    Ok(vec![
+        "NOTICE: ssh was not run, so the SSH config is not checked; validate --check-ssh does that"
+            .to_owned(),
+    ])
 }
 
-/// `validate [TARGET] [--settings-only]`: exit 0 when the configuration is valid, 1 otherwise.
+/// What is wrong with the blocklist files of both proxies.
+fn block_list_problems(cfg: &Config) -> Vec<String> {
+    let mut problems = check_files(&cfg.block_lists);
+    problems.extend(check_files(&cfg.reverse_block_lists));
+    problems
+}
+
+/// `validate [TARGET] [--settings-only | --check-ssh]`: exit 0 when the configuration is valid, 1
+/// otherwise.
 ///
 /// Without `--settings-only`, it also runs the [`preflight_checks`] and reports the
-/// open-file limit as startup would.
+/// open-file limit as startup would. Only `--check-ssh` runs the `ssh` program.
 pub fn cmd_validate(mut cli: CliInput, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let mut settings_only = false;
+    let (mut settings_only, mut run_ssh) = (false, false);
     if let Some(Command::Validate {
         target,
         settings_only: only,
+        check_ssh,
     }) = cli.args.command.take()
     {
         settings_only = only;
+        run_ssh = check_ssh;
         if let Some(t) = target {
             cli.args.target = Some(t);
         }
     }
     match load_config(cli) {
         Ok(cfg) => {
+            let mut ssh_lines = Vec::new();
             if !settings_only {
-                if let Err(e) = preflight_checks(&cfg) {
-                    let _ = writeln!(err, "config invalid: {e}");
-                    return EXIT_FATAL;
+                match preflight_checks(&cfg, run_ssh) {
+                    Ok(lines) => ssh_lines = lines,
+                    Err(e) => {
+                        let _ = writeln!(err, "config invalid: {e}");
+                        return EXIT_FATAL;
+                    }
                 }
             }
             let path = cfg
@@ -546,10 +750,14 @@ pub fn cmd_validate(mut cli: CliInput, out: &mut dyn Write, err: &mut dyn Write)
             for notice in cfg.notices() {
                 let _ = writeln!(out, "{notice}");
             }
-            for warning in cfg.mitm_tls_warnings() {
+            for warning in warnings(&cfg, !settings_only).into_iter().chain(ssh_lines) {
                 let _ = writeln!(out, "{warning}");
             }
             if !settings_only {
+                // With --allow-missing-block-list, the preflight checks let these pass.
+                for problem in block_list_problems(&cfg) {
+                    let _ = writeln!(out, "WARN: {problem}");
+                }
                 let (connections, flag) = fd_budget(&cfg);
                 if let Some(notice) = preflight::fd_limit_notice(connections, flag) {
                     let _ = writeln!(out, "{notice}");
@@ -1024,7 +1232,7 @@ mod tests {
         };
         cfg.validate()
             .expect("settings alone stay valid (--settings-only)");
-        let err = preflight_checks(&cfg).unwrap_err();
+        let err = preflight_checks(&cfg, false).unwrap_err();
         assert!(
             err.starts_with(&format!("cannot read --error-page {}", missing.display())),
             "{err}"
@@ -1096,10 +1304,20 @@ mod tests {
         };
         let template = ErrorPageTemplate::from_template("<p>custom {{status}} [{{target}}]</p>");
         let (access, _log) = capture_access().await;
-        let reverse = ReverseProxy::start(&cfg, None, &access, &quiet_logger(), &template)
-            .await
-            .unwrap()
-            .expect("reverse proxy enabled");
+        let reverse = ReverseProxy::start(
+            &cfg,
+            ReverseInputs {
+                auth: None,
+                mitm: None,
+                error_page: &template,
+                block_lists: None,
+            },
+            &access,
+            &quiet_logger(),
+        )
+        .await
+        .unwrap()
+        .expect("reverse proxy enabled");
         let addr = reverse.forwards()[0].local;
 
         let mut stream = TcpStream::connect(addr).await.unwrap();

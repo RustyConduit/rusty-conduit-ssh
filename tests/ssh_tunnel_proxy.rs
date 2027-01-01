@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,11 +41,11 @@ impl UpstreamDialer for CappedTimeout {
     }
 }
 
-fn tunnel_config(mock: &MockSsh, socks: &MockSocks, no_reconnect: bool) -> SshTunnelConfig {
+fn tunnel_config(mock: &MockSsh, addr: SocketAddr, no_reconnect: bool) -> SshTunnelConfig {
     let cfg = Config {
         ssh_target: Some(SSH_TARGET.into()),
         ssh_bin: mock.bin(),
-        ssh_socks_port: socks.addr.port(),
+        ssh_socks_port: addr.port(),
         no_reconnect,
         reconnect_initial_delay: Duration::from_millis(20),
         reconnect_max_delay: Duration::from_millis(100),
@@ -58,7 +59,10 @@ fn tunnel_config(mock: &MockSsh, socks: &MockSocks, no_reconnect: bool) -> SshTu
 
 struct Tunnel {
     mock: MockSsh,
+    /// What is behind the `-D` listener of the mock.
     socks: MockSocks,
+    /// The `-D` address.
+    addr: SocketAddr,
     handle: SshHandle,
     state: watch::Receiver<TunnelState>,
     app: CancellationToken,
@@ -69,15 +73,18 @@ impl Tunnel {
         let mock = MockSsh::new();
         let socks = MockSocks::start().await;
         socks.set_up(socks_up);
+        mock.relay_to(socks.addr);
+        let addr = SocketAddr::from(([127, 0, 0, 1], closed_port().await));
         let app = CancellationToken::new();
         let (handle, state) = SshSupervisor::spawn(
-            tunnel_config(&mock, &socks, no_reconnect),
+            tunnel_config(&mock, addr, no_reconnect),
             quiet_logger(),
             app.clone(),
         );
         Self {
             mock,
             socks,
+            addr,
             handle,
             state,
             app,
@@ -168,10 +175,10 @@ async fn ready_only_once_socks_answers_and_argv_is_correct() {
     assert_eq!(*tunnel.state.borrow(), TunnelState::Connecting);
 
     tunnel.socks.set_up(true);
-    assert_eq!(tunnel.handle.wait_ready(WAIT).await, Ok(tunnel.socks.addr));
+    assert_eq!(tunnel.handle.wait_ready(WAIT).await, Ok(tunnel.addr));
 
     let args = tunnel.mock.lines("args");
-    let bind = tunnel.socks.addr.to_string();
+    let bind = tunnel.addr.to_string();
     assert_eq!(&args[..5], ["-N", "-T", "-4", "-D", bind.as_str()]);
     assert!(
         args.iter().any(|a| a == "ExitOnForwardFailure=yes"),
@@ -236,7 +243,7 @@ async fn tunnel_drop_fails_requests_then_reconnect_restores_traffic() {
     );
 
     tunnel.socks.set_up(true);
-    assert_eq!(tunnel.handle.wait_ready(WAIT).await, Ok(tunnel.socks.addr));
+    assert_eq!(tunnel.handle.wait_ready(WAIT).await, Ok(tunnel.addr));
     assert_traffic_flows(&proxy, origin_port, echo_port).await;
 
     proxy.stop().await;
