@@ -30,10 +30,10 @@
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0003 done
-- Next role: planner
-- Next action: review phase-0003 and continue
-- Last verified evidence: phase-0003 `## Verify` exits 0 (110 config/ssh unit tests, 11 validate_cmd, 8 ssh_tunnel_proxy); all other test targets, rustdoc and PURE_RUST_CRYPTO_OK
+- Current position: phase-0004 delegated
+- Next role: executor
+- Next action: execute phase-0004
+- Last verified evidence: planner verified phase-0003 diff (f23ac84) and re-ran verify suite (110 unit + 11 validate_cmd + 8 ssh_tunnel_proxy passed)
 - Blockers: none
 
 ## Review
@@ -53,3 +53,4 @@
 - phase-0003 needs-human: sub-tasks 1-2 done; the passphrase file limit of sub-task 3 does not reach the binary without a change outside the scope
 - planner resolved phase-0003 escalation (Option A: added `src/lib.rs` to Scope: In; unconditional non-loopback `--ssh-socks-bind` notice) and steered open `sub-ssh-p3` session
 - phase-0003 done: notice for every non-loopback `--ssh-socks-bind`, 150 ms `ssh -D` settle, `--config` (4 MiB) and `--mitm-ca-passphrase-file` (64 KiB) limited to regular files
+- planner accepted phase-0003 and delegated phase-0004 to herdr-subagent claude (opus, effort=high)
