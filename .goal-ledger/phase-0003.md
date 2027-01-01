@@ -1,6 +1,6 @@
 # phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 
-- Status: needs-human — reason: sub-task 3 bounds `Config::resolve_passphrase`, but only unit tests call it: the binary reads `--mitm-ca-passphrase-file` with the engine's unbounded `MitmOptions::resolve_passphrase` (engine v0.9.0 `src/mitm/mod.rs:120`, reached from `src/lib.rs:239` and `src/lib.rs:477`), so a 1 MiB file is still accepted and a FIFO still hangs `validate`. May this phase also change `src/lib.rs`, so that both places use the bounded reader and hand the engine the passphrase inline, or should it be fixed in the engine, or left as it is?
+- Status: ongoing
 - Owner: executor
 - Depends on: phase-0002
 - Goal: Emit a `SECURITY NOTICE` for non-loopback `--ssh-socks-bind`, close the zero-settle `ssh -D` readiness race window, and bound `FileConfig::load` and `Config::resolve_passphrase` to regular files within size caps with passphrase zeroization.
@@ -12,14 +12,16 @@
 - In `src/ssh.rs:766-789`, `pick_loopback_port()` drops the listener before spawning `ssh`, and when `reverse_forwards.is_empty()` `settle` is `Duration::ZERO`. If a local rogue SOCKS5 listener answers `wait_for_socks(addr)` while `ssh` is still authenticating/binding, `sleep(Duration::ZERO)` completes immediately and publishes `TunnelState::Ready(addr)` before `ssh` exits on `ExitOnForwardFailure=yes`. Using a short non-zero `SOCKS_READY_GRACE` (150 ms) in `run_attempt` gives `ExitOnForwardFailure=yes` a window to abort when a port collision occurs without noticeable UX delay, and keeps mock-`ssh` integration tests fast and green.
 - `FileConfig::load` (`src/config.rs:636-643`) and `Config::resolve_passphrase` (`src/config.rs:1216-1234`) use unbounded `fs::read_to_string` without `is_file()` checks or zeroization of intermediate passphrase text.
 
+- Planner answer to escalation: Option A approved — `src/lib.rs` is added to `Scope: In`. Have both startup (`src/lib.rs:239`) and `preflight_before_ssh` (`src/lib.rs:477`) resolve `--mitm-ca-passphrase-file` via `cfg.resolve_passphrase()` and pass the resolved value inline in `MitmOptions.passphrase` (with `passphrase_file = None`) so the binary enforces the 64 KiB regular-file bound immediately even while pinned to engine v0.9.0. Also emit the non-loopback `--ssh-socks-bind` `SECURITY NOTICE` unconditionally whenever `!self.ssh_socks_bind.is_loopback()` (even in reverse-only mode, since `build_ssh_args` always passes `-D`). Keep `SOCKS_READY_GRACE = 150ms` as-is.
+
 ## Scope
-- In: `src/config.rs`, `src/ssh.rs`, `tests/validate_cmd.rs`, `tests/ssh_tunnel_proxy.rs`
+- In: `src/config.rs`, `src/lib.rs`, `src/ssh.rs`, `tests/validate_cmd.rs`, `tests/ssh_tunnel_proxy.rs`
 - Out: `src/parent_death.rs`, `src/askpass.rs`, `Cargo.toml`, `DOX.md`, `docs/`
 
 ## Sub-tasks
-1. [done] In `Config::notices()` (`src/config.rs:1244-1290`), emit a `SECURITY NOTICE` whenever `self.forward_enabled() && !self.ssh_socks_bind.is_loopback()`, warning that OpenSSH's `-D` SOCKS5 listener has no authentication and bypasses `rusty-conduit-ssh` filters and logs — done when: unit tests verify the notice appears for `0.0.0.0` (when forward is enabled), is absent for `127.0.0.1` / `::1`, and is absent when forward is disabled.
+1. [todo] In `Config::notices()` (`src/config.rs:1244-1290`), emit a `SECURITY NOTICE` whenever `!self.ssh_socks_bind.is_loopback()` (including reverse-only mode, since `build_ssh_args` always passes `-D`), warning that OpenSSH's `-D` SOCKS5 listener has no authentication and bypasses `rusty-conduit-ssh` filters and logs — done when: unit tests verify the notice appears for `0.0.0.0` (both forward and reverse-only modes) and is absent for `127.0.0.1` / `::1`.
 2. [done] In `src/ssh.rs:770-789`, replace `Duration::ZERO` with `const SOCKS_READY_GRACE: Duration = Duration::from_millis(150);` when `cfg.reverse_forwards.is_empty()` (keeping `REVERSE_READY_GRACE` = 1 s when reverse forwards are configured) and add a unit test verifying that if a rogue SOCKS5 server is already listening on `addr` and the `ssh` child exits within the settle window, `run_attempt` does NOT publish `TunnelState::Ready(addr)` — done when: the new test and `tests/ssh_tunnel_proxy.rs` pass cleanly.
-3. [ongoing] Add a bounded regular-file reader (`is_file()` pre-open + post-open + `file.take(max + 1)`) in `src/config.rs` and apply it to `FileConfig::load` (4 MiB cap) and `Config::resolve_passphrase` (64 KiB cap, reading into `zeroize::Zeroizing` before returning the trimmed passphrase) — done when: unit tests verify oversized files, directories, and (on Unix) `/dev/zero` are rejected cleanly for both `--config` and `--mitm-ca-passphrase-file`.
+3. [todo] Add a bounded regular-file reader (`is_file()` pre-open + post-open + `file.take(max + 1)`) in `src/config.rs` and apply it to `FileConfig::load` (4 MiB cap) and `Config::resolve_passphrase` (64 KiB cap, reading into `zeroize::Zeroizing`), and wire `src/lib.rs` (`:239` and `:477`) to resolve the passphrase via `cfg.resolve_passphrase()` and hand `MitmOptions` the inline value with `passphrase_file = None` — done when: unit tests and `tests/validate_cmd.rs` verify oversized files, directories, and (on Unix) `/dev/zero` are rejected cleanly for both `--config` and `--mitm-ca-passphrase-file`.
 4. [todo] Run phase verification — done when: every command in `## Verify` exits 0.
 
 ## Verify
@@ -39,6 +41,7 @@ cargo test --locked --test validate_cmd --test ssh_tunnel_proxy
 - sub-task 2: `run_attempt` waits `SOCKS_READY_GRACE` (150 ms) instead of zero after the `-D` probe when there are no reverse forwards
 - sub-task 3: added `read_bounded` in `src/config.rs` and used it in `FileConfig::load` (4 MiB) and `Config::resolve_passphrase` (64 KiB), with unit tests and a `validate --config` binary test; left ongoing because the binary does not use the second one
 - escalated: see `Status`; sub-task 4 not started as such, but the `## Verify` commands already pass on the partial work
+- planner answered escalation: approved Option A (added `src/lib.rs` to Scope: In for bounded `--mitm-ca-passphrase-file` resolution), expanded `--ssh-socks-bind` notice to fire whenever `!ssh_socks_bind.is_loopback()` (including reverse-only mode), kept `SOCKS_READY_GRACE = 150ms`; returned sub-tasks 1 and 3 to `[todo]` and steered `sub-ssh-p3`
 
 ## Evidence
 - (append-only: command → observed result)
