@@ -1,0 +1,47 @@
+# GOAL — SSH CLI Zero-UX-Impact Security Hardening
+
+## Goal
+- Goal ID: 20270101-ssh-zero-ux-security
+- Outcome: Patch all verified zero-UX-impact security vulnerabilities and hardening gaps in `rusty-conduit-ssh` (F-19, F-20, F-18, F-28, F-30) with regression tests and updated DOX contracts.
+- Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
+- Goal status: approved
+- Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
+- Last completed phase: none
+
+## Execution
+- Execution mode: delegated
+- Planner tier: Antigravity (Gemini Neon High)
+- Executor tier: herdr-subagent claude (opus, effort=high)
+- Full verification: cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked && python3 scripts/check-pure-rust-crypto.py
+
+## Git
+- Repository: yes
+- Strategy: isolated-branch
+- Starting branch: main
+- Work branch: goal/20270101-ssh-zero-ux-security
+- Baseline commit: 6b567df06dbc081db2debf629d97f93b0280e2e0
+- Starting upstream at start: origin/main@6b567df06dbc081db2debf629d97f93b0280e2e0
+- Work upstream at start: none
+
+## Phases
+- [todo] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
+- [todo] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
+- [todo] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
+- [todo] phase-0004 — Update DOX contracts and run full verification
+
+## Handoff
+- Current position: approved on goal/20270101-ssh-zero-ux-security
+- Next role: planner
+- Next action: begin execution and delegate phase-0001
+- Last verified evidence: validate_goal_ledger.py passed (4 phases, 0 warnings)
+- Blockers: none
+
+## Review
+- Reviewed by: none
+- Verification result: none
+- Diff reviewed: none
+- Findings: none
+
+## Log
+- created ledger with 4 phases
+- user approved Gates A-C; created isolated branch goal/20270101-ssh-zero-ux-security from main@6b567df06dbc081db2debf629d97f93b0280e2e0
