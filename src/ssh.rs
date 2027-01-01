@@ -921,6 +921,10 @@ fn request_terminate(child: &Child) -> bool {
     let Some(pid) = child.id().and_then(|id| libc::pid_t::try_from(id).ok()) else {
         return false;
     };
+    // `kill` treats 0 and negative values as process groups, or as every process.
+    if pid <= 0 {
+        return false;
+    }
     // SAFETY: `kill` takes integer arguments and touches no memory.
     unsafe { libc::kill(pid, libc::SIGTERM) == 0 }
 }

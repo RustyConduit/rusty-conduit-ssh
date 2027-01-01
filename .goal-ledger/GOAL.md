@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: none
+- Last completed phase: phase-0001
 
 ## Execution
 - Execution mode: delegated
@@ -24,16 +24,16 @@
 - Work upstream at start: none
 
 ## Phases
-- [ongoing] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
+- [done] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
 - [todo] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
 - [todo] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0001 executing
-- Next role: executor
-- Next action: finish phase-0001
-- Last verified evidence: goal-ledger(approve) committed on goal/20270101-ssh-zero-ux-security
+- Current position: phase-0001 done
+- Next role: planner
+- Next action: review phase-0001 and continue
+- Last verified evidence: phase-0001 `## Verify` exits 0 (fmt, clippy, parent_death 1 passed, ssh:: 28 passed)
 - Blockers: none
 
 ## Review
@@ -46,3 +46,4 @@
 - created ledger with 4 phases
 - user approved Gates A-C; created isolated branch goal/20270101-ssh-zero-ux-security from main@6b567df06dbc081db2debf629d97f93b0280e2e0
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
+- phase-0001 done: macOS watchdog and `request_terminate` PID guards, `EINTR` retry, 5 new unit tests
