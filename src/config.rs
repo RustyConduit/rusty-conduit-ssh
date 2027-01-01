@@ -1288,7 +1288,8 @@ impl Config {
                 self.reverse_bind
             ));
         }
-        if self.forward_enabled() && !self.ssh_socks_bind.is_loopback() {
+        // `ssh -D` runs with only the reverse proxy enabled, too.
+        if !self.ssh_socks_bind.is_loopback() {
             out.push(format!(
                 "SECURITY NOTICE: --ssh-socks-bind is the non-loopback address {}; the SOCKS5 \
                  listener of `ssh -D` there has NO authentication, and its connections bypass the \
@@ -2819,25 +2820,32 @@ extra_args = ["-o", "Compression=yes"]
     }
 
     #[test]
-    fn ssh_socks_notice_only_for_non_loopback_bind_with_forward_proxy() {
+    fn ssh_socks_notice_only_for_non_loopback_bind() {
         let _env = EnvGuard::new(&[]);
-        for bind in ["0.0.0.0", "192.168.1.10", "::"] {
-            let notices = load(&["--ssh-socks-bind", bind]).unwrap().notices();
-            assert_eq!(notices.len(), 1, "{notices:?}");
-            assert!(notices[0].starts_with("SECURITY NOTICE: "), "{notices:?}");
-            for part in ["--ssh-socks-bind", bind, "NO authentication", "bypass"] {
-                assert!(notices[0].contains(part), "{part}: {notices:?}");
+        let reverse_only = [
+            "--http-port",
+            "0",
+            "--socks-port",
+            "0",
+            "--reverse-http-port",
+            "8888",
+        ];
+        for (mode, forward) in [(&[][..], true), (&reverse_only[..], false)] {
+            let load = |bind| load(&[mode, &["--ssh-socks-bind", bind]].concat()).unwrap();
+            for bind in ["0.0.0.0", "192.168.1.10", "::"] {
+                let cfg = load(bind);
+                assert_eq!(cfg.forward_enabled(), forward);
+                let notices = cfg.notices();
+                assert_eq!(notices.len(), 1, "{notices:?}");
+                assert!(notices[0].starts_with("SECURITY NOTICE: "), "{notices:?}");
+                for part in ["--ssh-socks-bind", bind, "NO authentication", "bypass"] {
+                    assert!(notices[0].contains(part), "{part}: {notices:?}");
+                }
+            }
+            for bind in ["127.0.0.1", "::1"] {
+                assert!(load(bind).notices().is_empty(), "{bind}");
             }
         }
-        for bind in ["127.0.0.1", "::1"] {
-            let cfg = load(&["--ssh-socks-bind", bind]).unwrap();
-            assert!(cfg.notices().is_empty(), "{bind}");
-        }
-        let reverse_only = ["--http-port", "0", "--socks-port", "0"];
-        let reverse_only = [&reverse_only[..], &["--reverse-http-port", "8888"]].concat();
-        let cfg = load(&[&reverse_only[..], &["--ssh-socks-bind", "0.0.0.0"]].concat()).unwrap();
-        assert!(!cfg.forward_enabled());
-        assert!(cfg.notices().is_empty());
     }
 
     #[test]

@@ -163,6 +163,40 @@ fn validate_checks_the_mitm_ca_files_unless_settings_only() {
 }
 
 #[test]
+fn mitm_passphrase_file_must_be_a_small_regular_file() {
+    let large = TempFile::new("large-pass", &"x".repeat(64 * 1024 + 1));
+    let small = TempFile::new("small-pass", &"x".repeat(64 * 1024));
+    let dir = std::env::temp_dir();
+    let mut cases = vec![
+        (large.path(), "larger than 64 KiB"),
+        (dir.to_str().unwrap(), "not a regular file"),
+    ];
+    if cfg!(unix) {
+        cases.push(("/dev/zero", "not a regular file"));
+    }
+    let args = |path| {
+        let ca = ["--mitm-ca-p12", "/nonexistent/ca.p12"];
+        [&ca[..], &["--mitm-ca-passphrase-file", path]].concat()
+    };
+    for (path, problem) in cases {
+        let expected =
+            format!("MITM setup failed: failed to read passphrase file {path}: {problem}");
+        let (code, _, err) = run(&[&args(path)[..], &["validate", "example.test"]].concat());
+        assert_eq!(code, Some(1), "{err}");
+        assert_eq!(err.trim_end(), format!("config invalid: {expected}"));
+        // Startup fails on it as well, before it runs `ssh`.
+        let start = ["--ssh-bin", "/nonexistent/ssh", "example.test"];
+        let (code, out, err) = run(&[&args(path)[..], &start].concat());
+        assert_eq!(code, Some(1), "{err}");
+        assert!(format!("{out}{err}").contains(&expected), "{out}{err}");
+    }
+    // The largest file that fits is read, and the missing CA is the next problem.
+    let (code, _, err) = run(&[&args(small.path())[..], &["validate", "example.test"]].concat());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("/nonexistent/ca.p12"), "{err}");
+}
+
+#[test]
 fn validate_checks_the_block_list_files_unless_settings_only() {
     let empty = TempFile::new("empty-list", "# nothing here\n");
     let missing = "/nonexistent/list.txt";

@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use config::{CliInput, Command, Config};
 use http::{ErrorPageTemplate, HttpProxy};
 use logging::{AccessLogConfig, AccessLogger, LogLevel, Logger, ProxyDirection};
-use mitm::MitmState;
+use mitm::{MitmOptions, MitmState};
 use net::{Socks5UpstreamDialer, UpstreamDialer, DEFAULT_CONNECT_TIMEOUT};
 use reverse::ReverseProxy;
 use routing::{
@@ -236,8 +236,10 @@ pub async fn run_until(cfg: Config, logger: Logger, interrupted: CancellationTok
     // The same checks as `preflight_before_ssh`, but the MITM state is kept: it is built once
     // here (before `ssh` starts, so a bad CA fails first) and shared by the reverse proxy and
     // the forward engines instead of loading the CA again for each.
-    let mitm = match MitmState::from_options(&cfg.mitm_options())
-        .map_err(|e| format!("MITM setup failed: {e}"))
+    let mitm = match resolved_mitm_options(&cfg)
+        .and_then(|options| {
+            MitmState::from_options(&options).map_err(|e| format!("MITM setup failed: {e}"))
+        })
         .and_then(|mitm| ssh::check_ssh_setup(&tunnel_cfg).map(|askpass| (mitm, askpass)))
     {
         Ok((mitm, askpass)) => {
@@ -471,10 +473,23 @@ pub(crate) fn build_engines_with(
     (http, socks)
 }
 
+/// [`Config::mitm_options`] with the passphrase file already read, because the engine would read
+/// one of any kind and size. Nothing is read while MITM mode is off.
+fn resolved_mitm_options(cfg: &Config) -> Result<MitmOptions, String> {
+    let mut options = cfg.mitm_options();
+    if options.enabled() {
+        options.passphrase = cfg
+            .resolve_passphrase()
+            .map_err(|e| format!("MITM setup failed: {e}"))?;
+    }
+    options.passphrase_file = None;
+    Ok(options)
+}
+
 /// The offline checks startup would fail on before launching `ssh` (see [`preflight`]):
 /// the MITM CA and the `ssh` setup. Nothing connects to the SSH server.
 pub fn preflight_before_ssh(cfg: &Config, tunnel: &SshTunnelConfig) -> Result<(), String> {
-    preflight::check_mitm(&cfg.mitm_options())?;
+    preflight::check_mitm(&resolved_mitm_options(cfg)?)?;
     ssh::check_ssh_setup(tunnel).map(|_| ())
 }
 
@@ -608,6 +623,29 @@ mod tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn engine_gets_the_passphrase_and_not_its_file() {
+        let path =
+            std::env::temp_dir().join(format!("rusty-conduit-ssh-ca-pass-{}", std::process::id()));
+        std::fs::write(&path, "hunter2\n").unwrap();
+        let mut cfg = Config {
+            mitm_ca_p12: Some("ca.p12".into()),
+            mitm_ca_passphrase_file: Some(path.clone()),
+            ..Config::default()
+        };
+        let options = resolved_mitm_options(&cfg).unwrap();
+        assert_eq!(options.passphrase.as_deref(), Some("hunter2"));
+        assert_eq!(options.passphrase_file, None);
+
+        std::fs::remove_file(&path).unwrap();
+        let err = resolved_mitm_options(&cfg).unwrap_err();
+        assert!(err.starts_with("MITM setup failed: failed to read passphrase file "));
+        // Without a CA the file is not needed, so a missing one is no error.
+        cfg.mitm_ca_p12 = None;
+        let options = resolved_mitm_options(&cfg).unwrap();
+        assert_eq!((options.passphrase, options.passphrase_file), (None, None));
+    }
 
     /// Origin replying with a fixed HTTP/1.1 response and then closing.
     async fn spawn_origin() -> SocketAddr {
