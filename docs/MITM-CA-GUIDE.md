@@ -42,7 +42,7 @@ This guide covers:
   messengers). They refuse intercepted connections. MITM cannot yet be skipped for
   specific domains; for those clients, use an instance without MITM, or SOCKS (unless you enable
   `--socks-block-web`).
-- **There is no proxy authentication yet.** Keep `--bind` on loopback (the default), or restrict
+- **Proxy authentication is off by default.** Keep `--bind` on loopback (the default), or restrict
   access with a firewall.
 
 ---
@@ -137,14 +137,14 @@ rusty-conduit-ssh uses the certificate that matches the bundled private key as t
 
 ```sh
 # PEM, unencrypted key
-rusty-conduit-ssh my-bastion --mitm-ca-cert ca.pem --mitm-ca-key ca.key
+rusty-conduit-ssh deploy@bastion.example.com --mitm-ca-cert ca.pem --mitm-ca-key ca.key
 
 # PEM, encrypted key
-rusty-conduit-ssh my-bastion --mitm-ca-cert ca.pem --mitm-ca-key ca.enc.key --mitm-ca-passphrase-file ca.pass
+rusty-conduit-ssh deploy@bastion.example.com --mitm-ca-cert ca.pem --mitm-ca-key ca.enc.key --mitm-ca-passphrase-file ca.pass
 
 # PKCS#12, passphrase from a file or from the environment
-rusty-conduit-ssh my-bastion --mitm-ca-p12 ca.p12 --mitm-ca-passphrase-file ca.pass
-RUSTY_CONDUIT_SSH_MITM_CA_PASSPHRASE='choose-a-long-passphrase' rusty-conduit-ssh my-bastion --mitm-ca-p12 ca.p12
+rusty-conduit-ssh deploy@bastion.example.com --mitm-ca-p12 ca.p12 --mitm-ca-passphrase-file ca.pass
+RUSTY_CONDUIT_SSH_MITM_CA_PASSPHRASE='choose-a-long-passphrase' rusty-conduit-ssh deploy@bastion.example.com --mitm-ca-p12 ca.p12
 ```
 
 Or set the CA in the TOML config file:
@@ -324,7 +324,7 @@ Start rusty-conduit-ssh with MITM at `--log-level DEBUG`, which prints each acce
 then send a request through it that trusts only your CA:
 
 ```sh
-rusty-conduit-ssh my-bastion --mitm-ca-cert ca.pem --mitm-ca-key ca.key --log-level DEBUG 2>/dev/null &
+rusty-conduit-ssh deploy@bastion.example.com --mitm-ca-cert ca.pem --mitm-ca-key ca.key --log-level DEBUG 2>/dev/null &
 curl -sS -o /dev/null -w '%{http_code}
 ' -x http://127.0.0.1:3128 --cacert ca.pem https://example.com/
 # 200

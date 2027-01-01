@@ -1,7 +1,8 @@
 //! Supervisor for the system `ssh -N -T -D` dynamic tunnel.
 //!
-//! [`SshSupervisor::spawn`] runs `ssh`, probes its SOCKS listener for readiness, publishes
-//! [`TunnelState`] over a `watch` channel, and restarts the process with exponential backoff.
+//! [`SshSupervisor::spawn`] runs `ssh`, probes its SOCKS listener for readiness, makes sure that
+//! the listener is the one of this `ssh`, publishes [`TunnelState`] over a `watch` channel, and
+//! restarts the process with exponential backoff.
 //! With `--no-reconnect` it instead cancels the application shutdown token when the tunnel
 //! drops. Stdin and stderr are inherited by default so interactive SSH auth keeps working.
 //! With an SSH password file nothing is interactive: [`crate::askpass`] answers `ssh`, whose
@@ -26,8 +27,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::askpass::{self, Askpass, Login};
+use crate::askpass::{self, Askpass, Login, LoginFile};
 use crate::config::{Config, ConfigError, JumpPasswordFile, SshIpVersion};
+use crate::listener_owner::owns_listener;
 use crate::logging::Logger;
 use crate::net::TunnelState;
 
@@ -76,6 +78,8 @@ pub struct SshTunnelConfig {
     pub identity: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
     pub jump_password_files: Vec<JumpPasswordFile>,
+    /// Also answer keyboard-interactive password prompts from the password files.
+    pub allow_kbd_interactive: bool,
     /// The [`check_ssh_setup`] result, which makes `ssh` log in with the password files.
     /// Without it, `ssh` asks for the passwords itself.
     pub askpass: Option<Askpass>,
@@ -107,6 +111,7 @@ impl fmt::Debug for SshTunnelConfig {
             .field("identity", &self.identity)
             .field("password_file", &self.password_file)
             .field("jump_password_files", &self.jump_password_files)
+            .field("allow_kbd_interactive", &self.allow_kbd_interactive)
             .field("askpass", &self.askpass)
             .field("config_file", &self.config_file)
             .field("jump", &self.jump)
@@ -146,6 +151,7 @@ impl SshTunnelConfig {
             identity: cfg.ssh_identity.clone(),
             password_file: cfg.ssh_password_file.clone(),
             jump_password_files: cfg.ssh_jump_password_files.clone(),
+            allow_kbd_interactive: cfg.ssh_allow_kbd_interactive,
             askpass: None,
             config_file: cfg.ssh_config.clone(),
             jump: cfg.ssh_jump.clone(),
@@ -159,6 +165,10 @@ impl SshTunnelConfig {
             reverse_forwards: Vec::new(),
             inherit_stdio: true,
         })
+    }
+
+    fn uses_password_files(&self) -> bool {
+        self.password_file.is_some() || !self.jump_password_files.is_empty()
     }
 }
 
@@ -200,6 +210,9 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
         ),
         "-o".to_owned(),
         format!("ServerAliveCountMax={}", cfg.server_alive_count_max),
+        // With a shared connection, another `ssh` process would do the listening.
+        "-o".to_owned(),
+        "ControlPath=none".to_owned(),
     ]);
     if cfg.password_file.is_some() {
         // One try per login method and connection, and no `BatchMode yes` from the SSH config,
@@ -207,6 +220,12 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
         for option in ["NumberOfPasswordPrompts=1", "BatchMode=no"] {
             args.extend(["-o".to_owned(), option.to_owned()]);
         }
+    }
+    if cfg.uses_password_files() && !cfg.allow_kbd_interactive {
+        args.extend([
+            "-o".to_owned(),
+            "KbdInteractiveAuthentication=no".to_owned(),
+        ]);
     }
     for forward in &cfg.reverse_forwards {
         args.extend(["-R".to_owned(), forward.spec()]);
@@ -224,6 +243,11 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
         args.extend(["-J".to_owned(), jump.clone()]);
     }
     args.extend(cfg.extra_args.iter().cloned());
+    if cfg.password_file.is_none() {
+        // After the extra arguments, because the first value counts for `ssh`: someone who types
+        // the password can turn this login method on there.
+        args.extend(["-o".to_owned(), "PasswordAuthentication=no".to_owned()]);
+    }
     args.push("--".into());
     args.push(cfg.target.clone());
     args
@@ -231,14 +255,20 @@ pub fn build_ssh_args(cfg: &SshTunnelConfig, socks_addr: SocketAddr) -> Vec<Stri
 
 /// How long `ssh -G` or `ssh -V` may take; a `Match exec` block in the SSH config can run
 /// commands.
-const SSH_CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Offline checks of the `ssh` setup, run by `validate` and before the first `ssh` starts:
-/// the program exists, the `-i` and `-F` files can be read, and `ssh -G` accepts the
-/// configuration for the target. Nothing connects to the SSH server.
-///
-/// With password files, it also checks them and the OpenSSH version, and returns the value for [`SshTunnelConfig::askpass`].
-pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<Option<Askpass>, String> {
+/// What [`check_ssh_setup`] found out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshSetup {
+    /// The value for [`SshTunnelConfig::askpass`]; `Some` with password files.
+    pub askpass: Option<Askpass>,
+    /// `WARN:` lines about the SSH configuration.
+    pub warnings: Vec<String>,
+}
+
+/// Checks of the `ssh` setup that start no program: it exists, and the `-i`, `-F`, and password
+/// files can be read. Returns the path of the program.
+pub fn check_ssh_files(cfg: &SshTunnelConfig) -> Result<PathBuf, String> {
     let program = find_program(&cfg.ssh_bin)?;
     if let Some(identity) = &cfg.identity {
         std::fs::File::open(identity)
@@ -252,23 +282,59 @@ pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<Option<Askpass>, String>
     for path in cfg.password_file.iter().chain(jump_files) {
         askpass::check_password_file(path)?;
     }
-    let target = check_ssh_config(&program, cfg)?;
-    if cfg.password_file.is_none() && cfg.jump_password_files.is_empty() {
-        return Ok(None);
-    }
-    check_askpass_support(&program)?;
-    Ok(Some(Askpass {
-        program: std::env::current_exe()
-            .map_err(|e| format!("cannot find this program for the SSH password login: {e}"))?,
-        logins: password_logins(&program, cfg, &target)?,
-    }))
+    Ok(program)
 }
 
-/// Which prompts each password file answers, given the `ssh -G` output for the target.
+/// The full check of the `ssh` setup, before the first `ssh` starts and by `validate --check-ssh`:
+/// [`check_ssh_files`], and `ssh -G` accepts the configuration for the target. With password files,
+/// it also checks the OpenSSH version.
+///
+/// Nothing connects to the SSH server, but it runs the `ssh` program, and a `Match exec` block in
+/// the SSH config runs commands of its own.
+pub fn check_ssh_setup(cfg: &SshTunnelConfig) -> Result<SshSetup, String> {
+    let program = check_ssh_files(cfg)?;
+    let target = check_ssh_config(&program, cfg)?;
+    let mut warnings = Vec::new();
+    warnings.extend(host_key_warning("the SSH target", &target));
+    if !cfg.uses_password_files() {
+        return Ok(SshSetup {
+            askpass: None,
+            warnings,
+        });
+    }
+    check_askpass_support(&program)?;
+    let askpass = Askpass {
+        program: std::env::current_exe()
+            .map_err(|e| format!("cannot find this program for the SSH password login: {e}"))?,
+        logins: password_logins(&program, cfg, &target, &mut warnings)?,
+        allow_kbd_interactive: cfg.allow_kbd_interactive,
+    };
+    Ok(SshSetup {
+        askpass: Some(askpass),
+        warnings,
+    })
+}
+
+/// A warning if the `ssh -G` output for `host` turns host key checks off. OpenSSH prints `false`
+/// for both `no` and `off`.
+fn host_key_warning(host: &str, resolved: &str) -> Option<String> {
+    let value = resolved_option(resolved, "stricthostkeychecking")?;
+    matches!(value.to_ascii_lowercase().as_str(), "no" | "off" | "false").then(|| {
+        format!(
+            "WARN: the SSH configuration sets StrictHostKeyChecking to no for {host}, so ssh \
+             accepts any new host key, and another machine can pose as the server; add the key to \
+             known_hosts and remove the setting"
+        )
+    })
+}
+
+/// Which prompts each password file answers, given the `ssh -G` output for the target. Adds the
+/// [`host_key_warning`] of each jump host to `warnings`.
 fn password_logins(
     program: &Path,
     cfg: &SshTunnelConfig,
     target: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<Login>, String> {
     let jumps = resolved_option(target, "proxyjump");
     if jumps.is_none() && resolved_option(target, "proxycommand").is_none() {
@@ -297,6 +363,7 @@ fn password_logins(
     )];
     for JumpPasswordFile { host, path } in &cfg.jump_password_files {
         let resolved = resolve_jump_host(program, cfg, host)?;
+        warnings.extend(host_key_warning(&format!("jump host {host}"), &resolved));
         if resolved_option(&resolved, "batchmode") == Some("yes") {
             return Err(format!(
                 "the SSH configuration sets `BatchMode yes` for jump host {host}, which turns \
@@ -316,8 +383,10 @@ fn password_logins(
         .split(',')
         .filter(|h| !h.is_empty())
     {
-        let name = prompt_name(&resolve_jump_host(program, cfg, host)?);
+        let resolved = resolve_jump_host(program, cfg, host)?;
+        let name = prompt_name(&resolved);
         if !hosts[1..].iter().any(|(_, known, _)| *known == name) {
+            warnings.extend(host_key_warning(&format!("jump host {host}"), &resolved));
             hosts.push((format!("jump host {host}"), name, None));
         }
     }
@@ -382,7 +451,7 @@ fn split_jump_host(spec: &str) -> (Option<&str>, &str) {
 fn check_askpass_support(program: &Path) -> Result<(), String> {
     let mut command = std::process::Command::new(program);
     command.arg("-V");
-    let (_, _, version) = run_ssh_check(command, "ssh -V")?;
+    let (_, _, version) = run_check(command, "ssh -V")?;
     match openssh_version(&version) {
         Some(found) if found < (8, 4) => Err(format!(
             "SSH password files need OpenSSH 8.4 or newer, but {} is {}.{}",
@@ -478,7 +547,7 @@ fn check_ssh_config(program: &Path, cfg: &SshTunnelConfig) -> Result<String, Str
 
 /// Run an `ssh -G` command and return what it prints, or its error.
 fn resolved_ssh_config(command: std::process::Command) -> Result<String, String> {
-    let (status, stdout, stderr) = run_ssh_check(command, "ssh -G")?;
+    let (status, stdout, stderr) = run_check(command, "ssh -G")?;
     if status.success() {
         return Ok(stdout);
     }
@@ -495,9 +564,9 @@ fn resolved_ssh_config(command: std::process::Command) -> Result<String, String>
     })
 }
 
-/// Run an offline `ssh` command, called `name` in errors, within
-/// [`SSH_CONFIG_CHECK_TIMEOUT`]. Returns its status, stdout, and stderr.
-fn run_ssh_check(
+/// Run a command that only looks something up, called `name` in errors, within
+/// [`CHECK_TIMEOUT`]. Returns its status, stdout, and stderr.
+pub(crate) fn run_check(
     mut command: std::process::Command,
     name: &str,
 ) -> Result<(ExitStatus, String, String), String> {
@@ -513,7 +582,7 @@ fn run_ssh_check(
     // Read while it runs, so a long output cannot fill a pipe and block it.
     let stdout = read_in_background(child.stdout.take());
     let stderr = read_in_background(child.stderr.take());
-    let deadline = std::time::Instant::now() + SSH_CONFIG_CHECK_TIMEOUT;
+    let deadline = std::time::Instant::now() + CHECK_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -524,8 +593,8 @@ fn run_ssh_check(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "`{name}` did not finish within {}s while checking the SSH configuration",
-                    SSH_CONFIG_CHECK_TIMEOUT.as_secs()
+                    "`{name}` did not finish within {}s",
+                    CHECK_TIMEOUT.as_secs()
                 ));
             }
             Err(e) => return Err(format!("`{name}` failed: {e}")),
@@ -555,13 +624,13 @@ fn whole_seconds(d: Duration) -> u64 {
     d.as_secs() + u64::from(d.subsec_nanos() > 0)
 }
 
-fn next_delay(current: Duration, max: Duration) -> Duration {
+pub(crate) fn next_delay(current: Duration, max: Duration) -> Duration {
     current.saturating_mul(2).min(max)
 }
 
 /// `delay` scaled by a random factor in `[1 - RECONNECT_JITTER, 1 + RECONNECT_JITTER]`. Each
 /// `RandomState` is freshly keyed, which is random enough to de-synchronize retries.
-fn jittered(delay: Duration) -> Duration {
+pub(crate) fn jittered(delay: Duration) -> Duration {
     let hash = RandomState::new().hash_one(SystemTime::now());
     let frac = hash as f64 / u64::MAX as f64;
     delay.mul_f64(1.0 - RECONNECT_JITTER + 2.0 * RECONNECT_JITTER * frac)
@@ -736,12 +805,18 @@ async fn run_attempt(
         .stderr(stdio(cfg.inherit_stdio))
         .kill_on_drop(true);
     let mut nonce = String::new();
+    // Deleted when the login is over.
+    let mut login_file = None;
     if let Some(askpass) = &cfg.askpass {
         nonce = match askpass::new_nonce() {
             Ok(nonce) => nonce,
             Err(e) => return dropped(e, false),
         };
-        askpass.apply(&mut command, &nonce);
+        let file = match LoginFile::create(askpass) {
+            Ok(file) => login_file.insert(file),
+            Err(e) => return dropped(e, false),
+        };
+        askpass.apply(&mut command, file, &nonce);
         command.stderr(Stdio::piped());
     }
     crate::parent_death::guard(&mut command);
@@ -799,6 +874,39 @@ async fn run_attempt(
         status = child.wait() => return failed_start(status, login).await,
         () = tokio::time::sleep(settle) => {}
     }
+
+    // A program that got the port first would be given all the traffic, and `ssh` may still be
+    // busy with the login. Its PID can't have been reused, because we have not reaped it.
+    let Some(pid) = child.id() else {
+        return dropped("ssh has no process ID".into(), false);
+    };
+    let owner = tokio::task::spawn_blocking(move || owns_listener(pid, addr));
+    let owner = tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            terminate(&mut child).await;
+            return Attempt::Stopped;
+        }
+        status = child.wait() => return failed_start(status, login).await,
+        owner = owner => owner.unwrap_or_else(|e| Err(e.to_string())),
+    };
+    let refused = match owner {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "another program than the ssh that was started (PID {pid}) listens on {addr}"
+        )),
+        Err(e) => Some(format!("cannot tell which program listens on {addr}: {e}")),
+    };
+    if let Some(reason) = refused {
+        logger.error(format!(
+            "SECURITY: {reason}; stopping ssh, and sending no traffic there. If --ssh-bin is a \
+             wrapper script, it must start ssh with `exec`. The built-in SSH client \
+             (--ssh-backend russh) opens no such port"
+        ));
+        terminate(&mut child).await;
+        return dropped(reason, false);
+    }
+    drop(login_file);
 
     state.send_replace(TunnelState::Ready(addr));
     logger.info(format!("SSH tunnel ready on {addr}"));
@@ -926,8 +1034,7 @@ async fn wait_for_socks(addr: SocketAddr) {
     }
 }
 
-/// A plain TCP connect could be satisfied by an unrelated process, so require a SOCKS5
-/// method-selection reply.
+/// Whether a SOCKS5 server answers; any program could, so this does not tell whose it is.
 async fn probe_socks5(addr: SocketAddr) -> bool {
     let probe = async {
         let mut stream = TcpStream::connect(addr).await?;
@@ -1051,6 +1158,10 @@ mod tests {
                 "ServerAliveInterval=15",
                 "-o",
                 "ServerAliveCountMax=3",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "PasswordAuthentication=no",
                 "--",
                 "user@host",
             ]
@@ -1083,6 +1194,8 @@ mod tests {
                 "ServerAliveInterval=2",
                 "-o",
                 "ServerAliveCountMax=9",
+                "-o",
+                "ControlPath=none",
                 "-p",
                 "2222",
                 "-i",
@@ -1093,6 +1206,8 @@ mod tests {
                 "bastion",
                 "-v",
                 "-C",
+                "-o",
+                "PasswordAuthentication=no",
                 "--",
                 "user@host",
             ]
@@ -1112,6 +1227,35 @@ mod tests {
     }
 
     #[test]
+    fn argv_login_methods_follow_the_password_files() {
+        const NO_PASSWORD: &str = "PasswordAuthentication=no";
+        const NO_KBD: &str = "KbdInteractiveAuthentication=no";
+        let has = |cfg: &SshTunnelConfig, option: &str| {
+            let args = build_ssh_args(cfg, addr(1081));
+            args.windows(2).any(|w| w[0] == "-o" && w[1] == option)
+        };
+        // Without files, a server may still ask in the terminal.
+        let mut cfg = base_config();
+        assert!(has(&cfg, NO_PASSWORD) && !has(&cfg, NO_KBD));
+        cfg.password_file = Some("/k/pw".into());
+        assert!(!has(&cfg, NO_PASSWORD) && has(&cfg, NO_KBD));
+        cfg.allow_kbd_interactive = true;
+        assert!(!has(&cfg, NO_PASSWORD) && !has(&cfg, NO_KBD));
+
+        // The target gets no password from the file of a jump host.
+        let mut cfg = base_config();
+        cfg.jump_password_files = vec!["jump=/k/pw".parse().unwrap()];
+        assert!(has(&cfg, NO_PASSWORD) && has(&cfg, NO_KBD));
+
+        // `ssh` takes the first value, so this turns password login on again.
+        let mut cfg = base_config();
+        cfg.extra_args = vec!["-oPasswordAuthentication=yes".into()];
+        let args = build_ssh_args(&cfg, addr(1081));
+        let at = |arg: &str| args.iter().position(|a| a == arg).unwrap();
+        assert!(at("-oPasswordAuthentication=yes") < at(NO_PASSWORD));
+    }
+
+    #[test]
     fn openssh_versions_are_parsed() {
         for (text, version) in [
             ("OpenSSH_10.5p1, LibreSSL 3.3.6\n", Some((10, 5))),
@@ -1125,6 +1269,30 @@ mod tests {
         ] {
             assert_eq!(openssh_version(text), version, "{text}");
         }
+    }
+
+    #[test]
+    fn host_key_warning_covers_every_form_of_off() {
+        for (value, warns) in [
+            ("no", true),
+            ("off", true),
+            ("false", true),
+            ("yes", false),
+            ("true", false),
+            ("ask", false),
+            ("accept-new", false),
+        ] {
+            let resolved = format!("user alice\nstricthostkeychecking {value}\n");
+            let warning = host_key_warning("jump host a", &resolved);
+            assert_eq!(warning.is_some(), warns, "{value}");
+            if let Some(text) = warning {
+                assert!(
+                    text.starts_with("WARN: ") && text.contains(" jump host a,"),
+                    "{text}"
+                );
+            }
+        }
+        assert_eq!(host_key_warning("x", "user alice\n"), None);
     }
 
     #[test]
@@ -1340,172 +1508,77 @@ mod tests {
     mod process {
         use super::*;
         use crate::logging::LogLevel;
+        use crate::mock_ssh::{is_alive, kill_hard, MockSsh};
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Mutex;
         use tokio::net::TcpListener as AsyncListener;
 
         const WAIT: Duration = Duration::from_secs(10);
-        static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
-        /// A fake `ssh` that records its PID, argv, and any `SIGTERM` it handles.
-        struct MockSsh {
-            dir: PathBuf,
+        fn config(mock: &MockSsh, port: u16) -> SshTunnelConfig {
+            let mut cfg = base_config();
+            cfg.ssh_bin = mock.bin();
+            cfg.socks_port = port;
+            cfg.inherit_stdio = false;
+            cfg.reconnect_initial_delay = Duration::from_millis(20);
+            cfg.reconnect_max_delay = Duration::from_millis(100);
+            cfg.startup_timeout = WAIT;
+            cfg
         }
 
-        impl MockSsh {
-            fn new(term_handler: &str) -> Self {
-                Self::with_body(term_handler, "while :; do sleep 0.05; done")
-            }
-
-            fn with_body(term_handler: &str, body: &str) -> Self {
-                let dir = std::env::temp_dir().join(format!(
-                    "rcs-mock-ssh-{}-{}",
-                    std::process::id(),
-                    NEXT_DIR.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir_all(&dir).unwrap();
-                let d = dir.display();
-                let script = format!(
-                    "#!/bin/sh\n\
-                     [ \"$1\" = \"--probe\" ] && exit 0\n\
-                     trap '{term_handler}' TERM\n\
-                     printf '%s\\n' \"$@\" > '{d}/args'\n\
-                     echo \"$$\" >> '{d}/pids'\n\
-                     {body}\n"
-                );
-                let bin = dir.join("ssh");
-                fs::write(&bin, script).unwrap();
-                fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-                let mock = Self { dir };
-                mock.wait_until_executable();
-                mock
-            }
-
-            fn graceful() -> Self {
-                let probe = Self::new("");
-                let d = probe.dir.display().to_string();
-                let handler = format!("echo term >> \"{d}/terms\"; exit 0");
-                let script = fs::read_to_string(probe.bin())
-                    .unwrap()
-                    .replace("trap '' TERM", &format!("trap '{handler}' TERM"));
-                let replacement = probe.dir.join("ssh.new");
-                fs::write(&replacement, script).unwrap();
-                fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
-                fs::rename(&replacement, probe.bin()).unwrap();
-                probe.wait_until_executable();
-                probe
-            }
-
-            /// Another test's `fork` can briefly hold our write fd and cause `ETXTBSY`.
-            fn wait_until_executable(&self) {
-                for _ in 0..200 {
-                    match std::process::Command::new(self.bin())
-                        .arg("--probe")
-                        .status()
-                    {
-                        Ok(_) => return,
-                        Err(e) if e.raw_os_error() == Some(26) => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("mock ssh cannot run: {e}"),
-                    }
-                }
-                panic!("mock ssh stayed busy");
-            }
-
-            fn bin(&self) -> PathBuf {
-                self.dir.join("ssh")
-            }
-
-            fn lines(&self, name: &str) -> Vec<String> {
-                read_lines(&self.dir.join(name))
-            }
-
-            async fn wait_for_pids(&self, count: usize) -> Vec<String> {
-                let deadline = Instant::now() + WAIT;
-                loop {
-                    let pids = self.lines("pids");
-                    if pids.len() >= count {
-                        return pids;
-                    }
-                    assert!(Instant::now() < deadline, "only {} ssh starts", pids.len());
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-
-            fn config(&self, port: u16) -> SshTunnelConfig {
-                let mut cfg = base_config();
-                cfg.ssh_bin = self.bin();
-                cfg.socks_port = port;
-                cfg.inherit_stdio = false;
-                cfg.reconnect_initial_delay = Duration::from_millis(20);
-                cfg.reconnect_max_delay = Duration::from_millis(100);
-                cfg.startup_timeout = WAIT;
-                cfg
-            }
-        }
-
-        impl Drop for MockSsh {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        fn read_lines(path: &Path) -> Vec<String> {
-            fs::read_to_string(path)
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_owned)
-                .collect()
+        fn free_port() -> u16 {
+            pick_loopback_port(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap()
         }
 
         fn logger() -> Logger {
             Logger::with_writer(LogLevel::Quiet, Box::new(io::sink()))
         }
 
-        fn kill_hard(pid: &str) {
-            let status = std::process::Command::new("kill")
-                .args(["-KILL", pid])
-                .status()
-                .unwrap();
-            assert!(status.success());
+        /// A log to look at.
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+
+        impl Log {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
         }
 
-        fn is_alive(pid: &str) -> bool {
-            std::process::Command::new("kill")
-                .args(["-0", pid])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+        impl io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
 
-        /// In-process stand-in for the `ssh -D` listener.
-        async fn socks_listener() -> (u16, JoinHandle<()>) {
+        /// A SOCKS server in this process, which is not the `ssh` that was started.
+        async fn foreign_socks_server() -> (u16, JoinHandle<()>) {
             let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            (port, tokio::spawn(serve_greetings(listener)))
-        }
-
-        async fn serve_greetings(listener: AsyncListener) {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut greeting = [0u8; 3];
-                    if sock.read_exact(&mut greeting).await.is_ok() {
-                        let _ = sock.write_all(&[0x05, 0x00]).await;
-                    }
-                });
-            }
+            let server = async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut greeting = [0u8; 3];
+                        if sock.read_exact(&mut greeting).await.is_ok() {
+                            let _ = sock.write_all(&[0x05, 0x00]).await;
+                        }
+                    });
+                }
+            };
+            (port, tokio::spawn(server))
         }
 
         #[tokio::test]
         async fn ready_only_after_socks_listener_answers() {
-            let mock = MockSsh::graceful();
-            let port = pick_loopback_port(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+            let mock = MockSsh::new();
+            mock.hold(true);
+            let port = free_port();
             let (handle, rx) =
-                SshSupervisor::spawn(mock.config(port), logger(), CancellationToken::new());
+                SshSupervisor::spawn(config(&mock, port), logger(), CancellationToken::new());
             mock.wait_for_pids(1).await;
 
             let short = Duration::from_millis(250);
@@ -1515,23 +1588,51 @@ mod tests {
             );
             assert_eq!(*rx.borrow(), TunnelState::Connecting);
 
-            let listener = AsyncListener::bind(addr(port)).await.unwrap();
-            let server = tokio::spawn(serve_greetings(listener));
+            mock.hold(false);
             assert_eq!(handle.wait_ready(WAIT).await, Ok(addr(port)));
             assert_eq!(*rx.borrow(), TunnelState::Ready(addr(port)));
 
             let args = mock.lines("args");
             assert_eq!(&args[args.len() - 2..], ["--", "user@host"]);
             handle.shutdown().await;
+        }
+
+        #[tokio::test]
+        async fn a_listener_of_another_process_is_never_ready() {
+            // `ssh` is still busy with the login, and would only notice the taken port later.
+            let mock = MockSsh::new();
+            mock.hold(true);
+            let (port, server) = foreign_socks_server().await;
+            let cfg = config(&mock, port);
+            let (tx, rx) = watch::channel(TunnelState::Connecting);
+            let log = Log::default();
+            let logger = Logger::with_writer(LogLevel::Info, Box::new(log.clone()));
+            let stop = CancellationToken::new();
+            let attempt = run_attempt(&cfg, &logger, &tx, &stop);
+            let (attempt, pids) =
+                tokio::join!(tokio::time::timeout(WAIT, attempt), mock.wait_for_pids(1));
+
+            match attempt {
+                Ok(Attempt::Dropped { reason, was_ready }) => {
+                    assert!(reason.contains("another program"), "{reason}");
+                    assert!(!was_ready);
+                }
+                _ => panic!("the attempt went on"),
+            }
+            assert!(!rx.has_changed().unwrap(), "published {:?}", *rx.borrow());
+            assert!(!is_alive(&pids[0]), "ssh still runs");
+            let log = log.text();
+            assert!(log.contains("SECURITY: another program"), "{log}");
+            assert!(log.contains(&format!("127.0.0.1:{port}")), "{log}");
             server.abort();
         }
 
         #[tokio::test]
         async fn reverse_tunnel_that_exits_within_grace_is_never_ready() {
             // Stands in for sshd rejecting `tcpip-forward` after the `-D` probe passed.
-            let mock = MockSsh::with_body("", "sleep 0.3; exit 255");
-            let (port, server) = socks_listener().await;
-            let mut cfg = mock.config(port);
+            let mock = MockSsh::with_script("sleep 0.3; exit 255");
+            let (port, server) = foreign_socks_server().await;
+            let mut cfg = config(&mock, port);
             cfg.reverse_forwards = vec![ReverseForward {
                 remote: addr(18080),
                 local: addr(8080),
@@ -1552,12 +1653,11 @@ mod tests {
         async fn rogue_socks_server_on_the_port_is_never_ready() {
             // Stands in for `ssh` failing to bind `-D` just after the rogue server, which has
             // the port, passed the probe.
-            let mock = MockSsh::with_body(
-                "",
-                "while [ ! -e \"${0%/*}/answered\" ]; do sleep 0.01; done; exit 255",
+            let mock = MockSsh::with_script(
+                "while [ ! -e \"$dir/answered\" ]; do sleep 0.01; done; exit 255",
             );
             let rogue = AsyncListener::bind("127.0.0.1:0").await.unwrap();
-            let cfg = mock.config(rogue.local_addr().unwrap().port());
+            let cfg = config(&mock, rogue.local_addr().unwrap().port());
             let (tx, rx) = watch::channel(TunnelState::Connecting);
             let (logger, stop) = (logger(), CancellationToken::new());
             let answer_one_probe = async {
@@ -1584,7 +1684,7 @@ mod tests {
 
         #[tokio::test]
         async fn non_socks_listener_is_not_ready() {
-            let mock = MockSsh::graceful();
+            let mock = MockSsh::new();
             let listener = AsyncListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
@@ -1593,7 +1693,7 @@ mod tests {
                 }
             });
             let (handle, _rx) =
-                SshSupervisor::spawn(mock.config(port), logger(), CancellationToken::new());
+                SshSupervisor::spawn(config(&mock, port), logger(), CancellationToken::new());
             mock.wait_for_pids(1).await;
             assert!(matches!(
                 handle.wait_ready(Duration::from_millis(300)).await,
@@ -1605,10 +1705,10 @@ mod tests {
 
         #[tokio::test]
         async fn reconnects_after_forced_child_kill() {
-            let mock = MockSsh::graceful();
-            let (port, server) = socks_listener().await;
+            let mock = MockSsh::new();
+            let port = free_port();
             let (handle, mut rx) =
-                SshSupervisor::spawn(mock.config(port), logger(), CancellationToken::new());
+                SshSupervisor::spawn(config(&mock, port), logger(), CancellationToken::new());
             handle.wait_ready(WAIT).await.unwrap();
             let first = mock.wait_for_pids(1).await[0].clone();
 
@@ -1627,14 +1727,13 @@ mod tests {
             assert_eq!(handle.wait_ready(WAIT).await, Ok(addr(port)));
             handle.shutdown().await;
             assert!(!is_alive(&pids[1]));
-            server.abort();
         }
 
         #[tokio::test]
         async fn no_reconnect_cancels_app_token_and_stays_down() {
-            let mock = MockSsh::graceful();
-            let (port, server) = socks_listener().await;
-            let mut cfg = mock.config(port);
+            let mock = MockSsh::new();
+            let port = free_port();
+            let mut cfg = config(&mock, port);
             cfg.no_reconnect = true;
             let app = CancellationToken::new();
             let (handle, rx) = SshSupervisor::spawn(cfg, logger(), app.clone());
@@ -1651,13 +1750,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
             assert_eq!(mock.lines("pids").len(), 1);
             handle.shutdown().await;
-            server.abort();
         }
 
         #[tokio::test]
         async fn no_reconnect_reports_spawn_failure() {
-            let mock = MockSsh::graceful();
-            let mut cfg = mock.config(1);
+            let mock = MockSsh::new();
+            let mut cfg = config(&mock, 1);
             cfg.ssh_bin = mock.dir.join("missing-ssh");
             cfg.no_reconnect = true;
             let app = CancellationToken::new();
@@ -1672,11 +1770,12 @@ mod tests {
 
         #[tokio::test]
         async fn startup_timeout_terminates_child() {
-            let mock = MockSsh::graceful();
-            let port = pick_loopback_port(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
-            let mut cfg = mock.config(port);
+            let mock = MockSsh::new();
+            mock.hold(true);
+            let port = free_port();
+            let mut cfg = config(&mock, port);
             cfg.no_reconnect = true;
-            cfg.startup_timeout = Duration::from_millis(400);
+            cfg.startup_timeout = Duration::from_secs(1);
             let (handle, _rx) = SshSupervisor::spawn(cfg, logger(), CancellationToken::new());
             match handle.wait_ready(WAIT).await {
                 Err(SshError::Stopped(reason)) => assert!(reason.contains("not ready")),
@@ -1688,10 +1787,10 @@ mod tests {
 
         #[tokio::test]
         async fn shutdown_sends_sigterm_and_reaps_child() {
-            let mock = MockSsh::graceful();
-            let (port, server) = socks_listener().await;
+            let mock = MockSsh::new();
+            let port = free_port();
             let app = CancellationToken::new();
-            let (handle, rx) = SshSupervisor::spawn(mock.config(port), logger(), app.clone());
+            let (handle, rx) = SshSupervisor::spawn(config(&mock, port), logger(), app.clone());
             handle.wait_ready(WAIT).await.unwrap();
             let pid = mock.wait_for_pids(1).await[0].clone();
 
@@ -1700,36 +1799,33 @@ mod tests {
             assert!(!is_alive(&pid));
             assert!(!app.is_cancelled(), "handle shutdown must not stop the app");
             assert!(matches!(*rx.borrow(), TunnelState::Disconnected(_)));
-            server.abort();
         }
 
         #[tokio::test]
         async fn app_token_stops_the_tunnel() {
-            let mock = MockSsh::graceful();
-            let (port, server) = socks_listener().await;
+            let mock = MockSsh::new();
+            let port = free_port();
             let app = CancellationToken::new();
-            let (handle, _rx) = SshSupervisor::spawn(mock.config(port), logger(), app.clone());
+            let (handle, _rx) = SshSupervisor::spawn(config(&mock, port), logger(), app.clone());
             handle.wait_ready(WAIT).await.unwrap();
             let pid = mock.wait_for_pids(1).await[0].clone();
 
             app.cancel();
             tokio::time::timeout(WAIT, handle.shutdown()).await.unwrap();
             assert!(!is_alive(&pid));
-            server.abort();
         }
 
         #[tokio::test]
         async fn escalates_to_kill_when_sigterm_is_ignored() {
-            let mock = MockSsh::new("");
-            let (port, server) = socks_listener().await;
+            let mock = MockSsh::ignoring_term();
+            let port = free_port();
             let (handle, _rx) =
-                SshSupervisor::spawn(mock.config(port), logger(), CancellationToken::new());
+                SshSupervisor::spawn(config(&mock, port), logger(), CancellationToken::new());
             handle.wait_ready(WAIT).await.unwrap();
             let pid = mock.wait_for_pids(1).await[0].clone();
 
             handle.shutdown().await;
             assert!(!is_alive(&pid));
-            server.abort();
         }
     }
 }

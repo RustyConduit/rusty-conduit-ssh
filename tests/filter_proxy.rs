@@ -6,19 +6,16 @@ mod common;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use rusty_conduit_ssh::config::Config;
 use rusty_conduit_ssh::filter::FilterRule;
 use rusty_conduit_ssh::logging::{AccessLogConfig, AccessLogger, LogFormat, LogLevel};
 use rusty_conduit_ssh::server::{EngineHandlers, ListenPlan, Server};
-use rusty_conduit_ssh::{forward_routing, load_block_lists, run_until};
+use rusty_conduit_ssh::{forward_routing, load_block_lists};
 
 use common::*;
 
@@ -27,33 +24,6 @@ const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
 
 fn rules(list: &[&str]) -> Vec<FilterRule> {
     list.iter().map(|s| s.parse().unwrap()).collect()
-}
-
-fn reverse_specs(args: &[String]) -> Vec<String> {
-    args.windows(2)
-        .filter(|w| w[0] == "-R")
-        .map(|w| w[1].clone())
-        .collect()
-}
-
-fn listener_for(specs: &[String], remote_port: u16) -> SocketAddr {
-    let needle = format!(":{remote_port}:");
-    let spec = specs
-        .iter()
-        .find(|s| s.contains(&needle))
-        .unwrap_or_else(|| panic!("no -R for port {remote_port} in {specs:?}"));
-    let (_, local) = spec.split_once(&needle).unwrap();
-    local.parse().unwrap()
-}
-
-async fn wait_connectable(addr: SocketAddr) {
-    tokio::time::timeout(WAIT, async {
-        while TcpStream::connect(addr).await.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("listener {addr} never came up"));
 }
 
 async fn socks4a_connect(proxy: SocketAddr, host: &str, port: u16) -> u8 {
@@ -69,61 +39,13 @@ async fn socks4a_connect(proxy: SocketAddr, host: &str, port: u16) -> u8 {
     rep[1]
 }
 
-struct App {
-    mock: MockSsh,
-    socks: MockSocks,
-    stop: CancellationToken,
-    run: JoinHandle<ExitCode>,
-}
-
-impl App {
-    async fn start(configure: impl FnOnce(&mut Config)) -> Self {
-        let mock = MockSsh::new();
-        let socks = MockSocks::start().await;
-        socks.set_up(true);
-        let mut cfg = Config {
-            ssh_target: Some("user@filter.test".into()),
-            ssh_bin: mock.bin(),
-            ssh_socks_port: socks.addr.port(),
-            http_port: 0,
-            socks_port: 0,
-            ssh_startup_timeout: WAIT,
-            ..Config::default()
-        };
-        configure(&mut cfg);
-        cfg.validate().unwrap();
-        let stop = CancellationToken::new();
-        let run = tokio::spawn(run_until(cfg, quiet_logger(), stop.clone()));
-        mock.wait_for_pids(1).await;
-        Self {
-            mock,
-            socks,
-            stop,
-            run,
-        }
-    }
-
-    fn specs(&self) -> Vec<String> {
-        reverse_specs(&self.mock.lines("args"))
-    }
-
-    async fn stop(self) {
-        self.stop.cancel();
-        let code = tokio::time::timeout(WAIT, self.run)
-            .await
-            .expect("application did not stop")
-            .unwrap();
-        assert_eq!(code, ExitCode::SUCCESS);
-    }
-}
-
 #[tokio::test]
 async fn forward_blocklist_rejects_matching_hosts_without_dialing_tunnel() {
     let origin = spawn_http_origin().await;
     let echo = spawn_echo().await;
     let port = closed_port().await;
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.http_port = port;
         cfg.socks_port = port;
         cfg.block = rules(&["*.blocked.test", "127.0.0.0/8"]);
@@ -171,7 +93,7 @@ async fn forward_allowlist_permits_only_listed_hosts() {
     let echo = spawn_echo().await;
     let port = closed_port().await;
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.http_port = port;
         cfg.socks_port = port;
         cfg.allow = rules(&["*.allowed.test", "127.0.0.1/32"]);
@@ -209,7 +131,7 @@ async fn reverse_blocklist_blocks_loopback_ip_and_dns_resolving_to_loopback() {
     let origin = spawn_http_origin().await;
     let echo = spawn_echo().await;
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.reverse_http_port = 8888;
         cfg.reverse_socks_port = 8888;
         cfg.reverse_block = rules(&["127.0.0.0/8", "::1"]);
@@ -250,7 +172,7 @@ async fn forward_and_reverse_filters_are_independent() {
     let origin = spawn_http_origin().await;
     let forward_port = closed_port().await;
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.http_port = forward_port;
         cfg.reverse_http_port = 8888;
         // Forward blocks `127.0.0.1`, reverse allows `127.0.0.1`
@@ -313,7 +235,7 @@ async fn block_list_file_rejects_listed_names_without_dialing_tunnel() {
     let origin_port = origin.addr.port();
     let list = ListFile::new("ads.invalid\n0.0.0.0 tracker.invalid\n");
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.http_port = port;
         cfg.socks_port = port;
         cfg.block_lists = vec![list.path.clone()];
@@ -405,7 +327,7 @@ async fn reverse_proxy_ignores_block_list_files() {
     let port = closed_port().await;
     let list = ListFile::new("ads.invalid\n");
 
-    let app = App::start(|cfg| {
+    let app = App::start(MockSsh::new(), true, |cfg| {
         cfg.http_port = port;
         cfg.reverse_http_port = 8888;
         cfg.reverse_socks_port = 8888;

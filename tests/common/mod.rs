@@ -12,6 +12,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,6 +46,8 @@ use rusty_conduit_ssh::mitm::ca::CaMaterial;
 use rusty_conduit_ssh::mitm::signer::LeafSigner;
 use rusty_conduit_ssh::mitm::{crypto_provider, MitmState};
 use rusty_conduit_ssh::net::{Socks5UpstreamDialer, TunnelState, UpstreamDialer};
+#[cfg(unix)]
+use rusty_conduit_ssh::run_until;
 use rusty_conduit_ssh::server::{ListenPlan, ProtocolHandlers, Server, ShutdownReport};
 use rusty_conduit_ssh::EngineHandlers;
 
@@ -474,16 +478,26 @@ pub async fn spawn_echo() -> Upstream {
     spawn_upstream("127.0.0.1:0", None).await.unwrap()
 }
 
+static SPAWNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Start a program that outlives the call. On macOS, a program started while [`closed_port`] tries
+/// a port can inherit that socket, and would keep the port taken.
+pub fn spawn_child(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let _no_probe = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 /// A loopback port with nothing listening on it.
 /// Counts up through a range that no system assigns ports from by itself, so a test running at
 /// the same time can't be handed this port. Each test process starts somewhere else in it.
 pub async fn closed_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
+    let _no_spawn = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let start = (std::process::id() % 1000) as u16 * 12;
     loop {
         let port = 20_000 + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
-        if TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
     }
@@ -799,107 +813,109 @@ pub fn find<'a>(lines: &'a [String], needle: &str) -> &'a String {
 // Mock `ssh` executable
 // ---------------------------------------------------------------------------
 
-/// A fake `ssh` that records its argv, PID, and `SIGTERM`, then runs until signalled.
 #[cfg(unix)]
-pub struct MockSsh {
-    pub dir: PathBuf,
+mod mock_ssh;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use mock_ssh::{is_alive, kill_hard, MockSsh};
+
+// ---------------------------------------------------------------------------
+// The whole application on a mock `ssh`
+// ---------------------------------------------------------------------------
+
+/// [`run_until`] with a mock `ssh`. The mock does not forward anything, so tests connect to the
+/// local listeners named by its `-R` arguments.
+#[cfg(unix)]
+pub struct App {
+    pub mock: MockSsh,
+    /// What is behind the `-D` listener of the mock.
+    pub socks: MockSocks,
+    /// The `-D` address.
+    pub tunnel: SocketAddr,
+    pub stop: CancellationToken,
+    pub run: JoinHandle<ExitCode>,
 }
 
 #[cfg(unix)]
-impl MockSsh {
-    pub fn new() -> Self {
-        Self::with_term_delay("0")
+impl App {
+    /// All proxy ports are disabled unless `tweak` enables them.
+    pub async fn start(mock: MockSsh, socks_up: bool, tweak: impl FnOnce(&mut Config)) -> Self {
+        let socks = MockSocks::start().await;
+        socks.set_up(socks_up);
+        mock.relay_to(socks.addr);
+        let tunnel = SocketAddr::from(([127, 0, 0, 1], closed_port().await));
+        let mut cfg = Config {
+            ssh_target: Some("user@tunnel.test".into()),
+            ssh_bin: mock.bin(),
+            ssh_socks_port: tunnel.port(),
+            http_port: 0,
+            socks_port: 0,
+            reconnect_initial_delay: Duration::from_millis(20),
+            reconnect_max_delay: Duration::from_millis(100),
+            ssh_startup_timeout: WAIT,
+            ..Config::default()
+        };
+        tweak(&mut cfg);
+        cfg.validate().unwrap();
+        let stop = CancellationToken::new();
+        let run = tokio::spawn(run_until(cfg, quiet_logger(), stop.clone()));
+        mock.wait_for_pids(1).await;
+        Self {
+            mock,
+            socks,
+            tunnel,
+            stop,
+            run,
+        }
     }
 
-    /// Like [`Self::new`], but after recording `SIGTERM` the mock stays alive for
-    /// `seconds`, which exposes what is still running while `ssh` terminates.
-    pub fn with_term_delay(seconds: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
+    /// The `-R` arguments of the most recent `ssh` start.
+    pub fn specs(&self) -> Vec<String> {
+        self.mock
+            .lines("args")
+            .windows(2)
+            .filter(|w| w[0] == "-R")
+            .map(|w| w[1].clone())
+            .collect()
+    }
 
-        let dir = temp_dir("mock-ssh");
-        let d = dir.display();
-        let script = format!(
-            "#!/bin/sh\n\
-             [ \"$1\" = \"--probe\" ] && exit 0\n\
-             [ \"$1\" = \"-G\" ] && exit 0\n\
-             trap 'echo term >> \"{d}/terms\"; sleep {seconds}; exit 0' TERM\n\
-             printf '%s\\n' \"$@\" > '{d}/args'\n\
-             echo \"$$\" >> '{d}/pids'\n\
-             while :; do sleep 0.05; done\n"
+    pub async fn stop(self) {
+        self.stop.cancel();
+        let code = tokio::time::timeout(WAIT * 2, self.run)
+            .await
+            .expect("application did not stop")
+            .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+    }
+}
+
+/// The local listener behind the `<remote-ip>:<remote-port>:127.0.0.1:<local-port>` argument for
+/// `remote_port`.
+pub fn listener_for(specs: &[String], remote_port: u16) -> SocketAddr {
+    let parse = |spec: &String| {
+        let (remote, local) = spec
+            .rsplit_once(":127.0.0.1:")
+            .unwrap_or_else(|| panic!("-R target is not local loopback: {spec}"));
+        let port: u16 = remote.rsplit_once(':').unwrap().1.parse().unwrap();
+        let local: u16 = local.parse().unwrap();
+        assert_ne!(local, 0, "{spec}");
+        (port, SocketAddr::from(([127, 0, 0, 1], local)))
+    };
+    specs
+        .iter()
+        .map(parse)
+        .find(|(port, _)| *port == remote_port)
+        .unwrap_or_else(|| panic!("no -R for remote port {remote_port}: {specs:?}"))
+        .1
+}
+
+pub async fn wait_connectable(addr: SocketAddr) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while TcpStream::connect(addr).await.is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{addr} never opened"
         );
-        let staged = dir.join("ssh.new");
-        std::fs::write(&staged, script).unwrap();
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::rename(&staged, dir.join("ssh")).unwrap();
-        let mock = Self { dir };
-        mock.wait_until_executable();
-        mock
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-
-    /// A concurrent `fork` can briefly inherit the write fd and cause `ETXTBSY`.
-    fn wait_until_executable(&self) {
-        for _ in 0..400 {
-            match std::process::Command::new(self.bin())
-                .arg("--probe")
-                .status()
-            {
-                Ok(_) => return,
-                Err(e) if e.raw_os_error() == Some(26) => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("mock ssh cannot run: {e}"),
-            }
-        }
-        panic!("mock ssh stayed busy");
-    }
-
-    pub fn bin(&self) -> PathBuf {
-        self.dir.join("ssh")
-    }
-
-    pub fn lines(&self, name: &str) -> Vec<String> {
-        read_lines(&self.dir.join(name))
-    }
-
-    pub async fn wait_for_pids(&self, count: usize) -> Vec<String> {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let pids = self.lines("pids");
-            if pids.len() >= count {
-                return pids;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "only {} ssh starts",
-                pids.len()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for MockSsh {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-#[cfg(unix)]
-pub fn kill_hard(pid: &str) {
-    let status = std::process::Command::new("kill")
-        .args(["-KILL", pid])
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
-#[cfg(unix)]
-pub fn is_alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
 }

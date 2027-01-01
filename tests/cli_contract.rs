@@ -15,6 +15,9 @@ const SHARED_FLAGS: &[(&str, Option<&str>, &str)] = &[
     ("bind", Some("IP"), "IPv4 or IPv6 address to bind listeners to [default: 127.0.0.1]"),
     ("http-port", Some("PORT"), "HTTP/HTTPS proxy port, 0 to disable [default: 3128]"),
     ("socks-port", Some("PORT"), "SOCKS4/4a/5 proxy port, 0 to disable [default: 1080]"),
+    ("auth-user", Some("NAME"), "Username clients must present (HTTP Basic or SOCKS5; SOCKS4 is then refused). Needs a password [default: no authentication]"),
+    ("auth-password", Some("STR"), "Password clients must present (prefer the env var or a password file)"),
+    ("auth-password-file", Some("PATH"), "File containing the password clients must present (trailing newline is trimmed)"),
     ("max-connections", Some("N"), "Maximum concurrent client connections; excess connections are closed immediately, 0 = unlimited [default: 4096]"),
     ("tcp-keepalive", Some("DURATION"), "Idle time before TCP keepalive probes start on forward and reverse client and upstream sockets, 0 = disabled [default: 60s]"),
     ("tcp-keepalive-interval", Some("DURATION"), "Time between unanswered TCP keepalive probes [default: 10s]"),
@@ -22,6 +25,8 @@ const SHARED_FLAGS: &[(&str, Option<&str>, &str)] = &[
     ("allow", Some("RULE"), "Allowlist of destinations for the forward proxy (IP, CIDR, FQDN, or *.domain); repeatable or comma-separated. When combined with --block, serves as exceptions to the blocklist"),
     ("block", Some("RULE"), "Blocklist of destinations for the forward proxy (IP, CIDR, FQDN, or *.domain); repeatable or comma-separated. Combine with --allow to carve out exceptions"),
     ("block-list", Some("PATH"), "Blocklist file for the forward proxy: domain list, hosts file, or AdGuard DNS filter; repeatable or comma-separated. Re-read when it changes. Use --allow for exceptions"),
+    ("block-private", None, "Block private, loopback, link-local, and CGNAT networks for the forward proxy. Same as adding them to --block, so --allow then only lists exceptions"),
+    ("allow-missing-block-list", None, "Start even when a --block-list file is missing or unusable; it blocks nothing until it can be read. Until every file has loaded, --allow stays an allowlist. Also applies to --reverse-block-list and --reverse-allow"),
     ("mitm-ca-cert", Some("PATH"), "Path to PEM-encoded CA certificate (enables MITM together with --mitm-ca-key)"),
     ("mitm-ca-key", Some("PATH"), "Path to PEM-encoded CA private key"),
     ("mitm-ca-p12", Some("PATH"), "Path to PKCS#12 (.p12/.pfx) CA bundle (enables MITM)"),
@@ -67,6 +72,15 @@ fn shared_flags_match_family_contract() {
         );
         let rendered = arg.get_help().map(|h| h.to_string());
         assert_eq!(rendered.as_deref(), Some(*help), "--{long} help text");
+    }
+}
+
+#[test]
+fn help_never_shows_secret_env_values() {
+    for name in ["auth_password", "mitm_ca_passphrase"] {
+        let cmd = CliArgs::command();
+        let arg = cmd.get_arguments().find(|a| a.get_id() == name).unwrap();
+        assert!(arg.is_hide_env_values_set(), "{name}");
     }
 }
 
