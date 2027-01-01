@@ -41,6 +41,9 @@ const REVERSE_STABLE_UPTIME: Duration = Duration::from_secs(5);
 /// With `-R`, sshd can reject `tcpip-forward` just after the `-D` probe passes, so `ssh` must
 /// stay alive this long before the tunnel is reported ready.
 const REVERSE_READY_GRACE: Duration = Duration::from_secs(1);
+/// Without `-R`, how long `ssh` must stay alive after the `-D` probe passes. If another local
+/// SOCKS server took the port and answered the probe, `ssh` gets this long to fail its own bind.
+const SOCKS_READY_GRACE: Duration = Duration::from_millis(150);
 /// Reconnect waits are spread by this fraction either way, so many instances do not retry in
 /// lockstep.
 const RECONNECT_JITTER: f64 = 0.2;
@@ -783,7 +786,7 @@ async fn run_attempt(
     // `ssh` bound it, and with `-R` it can pass before sshd rejects the remote bind. `ssh`
     // exits on its own in both cases, so only report ready while it is still running.
     let settle = if cfg.reverse_forwards.is_empty() {
-        Duration::ZERO
+        SOCKS_READY_GRACE
     } else {
         REVERSE_READY_GRACE
     };
@@ -1543,6 +1546,40 @@ mod tests {
             assert!(mock.lines("pids").len() >= 2, "ssh was not restarted");
             handle.shutdown().await;
             server.abort();
+        }
+
+        #[tokio::test]
+        async fn rogue_socks_server_on_the_port_is_never_ready() {
+            // Stands in for `ssh` failing to bind `-D` just after the rogue server, which has
+            // the port, passed the probe.
+            let mock = MockSsh::with_body(
+                "",
+                "while [ ! -e \"${0%/*}/answered\" ]; do sleep 0.01; done; exit 255",
+            );
+            let rogue = AsyncListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = mock.config(rogue.local_addr().unwrap().port());
+            let (tx, rx) = watch::channel(TunnelState::Connecting);
+            let (logger, stop) = (logger(), CancellationToken::new());
+            let answer_one_probe = async {
+                let (mut sock, _) = rogue.accept().await.unwrap();
+                // So that the start of the script does not count against the settle time.
+                mock.wait_for_pids(1).await;
+                sock.read_exact(&mut [0u8; 3]).await.unwrap();
+                sock.write_all(&[0x05, 0x00]).await.unwrap();
+                fs::write(mock.dir.join("answered"), "").unwrap();
+                sock
+            };
+            let (attempt, _sock) =
+                tokio::join!(run_attempt(&cfg, &logger, &tx, &stop), answer_one_probe);
+
+            match attempt {
+                Attempt::Dropped { reason, was_ready } => {
+                    assert!(reason.contains("ssh exited"), "{reason}");
+                    assert!(!was_ready);
+                }
+                _ => panic!("the attempt did not end with the exit of ssh"),
+            }
+            assert!(!rx.has_changed().unwrap(), "published {:?}", *rx.borrow());
         }
 
         #[tokio::test]

@@ -70,6 +70,25 @@ fn validate_with_invalid_toml_exits_one() {
 }
 
 #[test]
+fn validate_rejects_a_config_that_is_not_a_small_regular_file() {
+    let large = TempFile::new("large", &"#".repeat(4 * 1024 * 1024 + 1));
+    let dir = std::env::temp_dir();
+    let mut cases = vec![
+        (large.path(), "larger than 4096 KiB"),
+        (dir.to_str().unwrap(), "not a regular file"),
+    ];
+    if cfg!(unix) {
+        cases.push(("/dev/zero", "not a regular file"));
+    }
+    for (path, problem) in cases {
+        let (code, _, err) = run(&["validate", "example.test", "--config", path]);
+        assert_eq!(code, Some(1), "{err}");
+        let expected = format!("config invalid: failed to read config file {path}: {problem}");
+        assert_eq!(err.trim_end(), expected);
+    }
+}
+
+#[test]
 fn unknown_flag_exits_two() {
     let (code, _, _) = run(&["example.test", "--no-such-flag"]);
     assert_eq!(code, Some(2));

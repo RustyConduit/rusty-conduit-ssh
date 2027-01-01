@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,6 +23,7 @@ use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::de::{self, Deserializer, Visitor};
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 use crate::filter::{FilterRule, HostFilter};
 use crate::http::ErrorPageTemplate;
@@ -33,6 +35,11 @@ use rusty_conduit_engine::blocklist::{BlocklistError, MAX_LISTS};
 use rusty_conduit_engine::cli_support::file::{
     merge_logging, merge_mitm, FileValueError, LoggingCliValues, MitmCliValues,
 };
+
+/// The largest `--config` file that is read.
+const MAX_CONFIG_FILE: usize = 4 * 1024 * 1024;
+/// The largest `--mitm-ca-passphrase-file` that is read.
+const MAX_PASSPHRASE_FILE: usize = 64 * 1024;
 
 /// Default bind address.
 pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -623,6 +630,33 @@ fn file_duration(key: &'static str, value: Option<&str>) -> Result<Option<Durati
         .transpose()
 }
 
+/// Read a regular file of at most `max` bytes as UTF-8. The text is wiped when dropped, because
+/// both files read here can hold the CA passphrase.
+fn read_bounded(path: &Path, max: usize) -> io::Result<Zeroizing<String>> {
+    let too_large = || io::Error::other(format!("larger than {} KiB", max / 1024));
+    let check = |metadata: fs::Metadata| {
+        if !metadata.is_file() {
+            Err(io::Error::other("not a regular file"))
+        } else if metadata.len() > max as u64 {
+            Err(too_large())
+        } else {
+            Ok(())
+        }
+    };
+    // Before opening, because that alone can block on a FIFO; and again on what was opened.
+    check(fs::metadata(path)?)?;
+    let file = fs::File::open(path)?;
+    check(file.metadata()?)?;
+    // Allocated once: a buffer that grows leaves copies behind that are not wiped.
+    let mut text = Zeroizing::new(String::with_capacity(max + 1));
+    // The file can have grown since the check.
+    file.take(max as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > max {
+        return Err(too_large());
+    }
+    Ok(text)
+}
+
 impl FileConfig {
     /// Parse TOML text.
     pub fn from_toml_str(text: &str, path: &Path) -> Result<Self, ConfigError> {
@@ -632,9 +666,9 @@ impl FileConfig {
         })
     }
 
-    /// Read and parse a TOML file.
+    /// Read and parse a TOML file: a regular file of at most 4 MiB.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+        let text = read_bounded(path, MAX_CONFIG_FILE).map_err(|source| ConfigError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?;
@@ -1212,18 +1246,19 @@ impl Config {
     }
 
     /// Resolve the CA passphrase from the inline value or the passphrase file
-    /// (trailing `\n` / `\r\n` trimmed).
+    /// (trailing `\n` / `\r\n` trimmed), which must be a regular file of at most 64 KiB.
     pub fn resolve_passphrase(&self) -> Result<Option<String>, ConfigError> {
         if let Some(p) = &self.mitm_ca_passphrase {
             return Ok(Some(p.clone()));
         }
         match &self.mitm_ca_passphrase_file {
             Some(path) => {
-                let text =
-                    fs::read_to_string(path).map_err(|source| ConfigError::ReadPassphraseFile {
+                let text = read_bounded(path, MAX_PASSPHRASE_FILE).map_err(|source| {
+                    ConfigError::ReadPassphraseFile {
                         path: path.clone(),
                         source,
-                    })?;
+                    }
+                })?;
                 let trimmed = text
                     .strip_suffix("\r\n")
                     .or_else(|| text.strip_suffix('\n'))
@@ -1251,6 +1286,15 @@ impl Config {
                  can reach that address can egress through this machine and reach its local \
                  services",
                 self.reverse_bind
+            ));
+        }
+        if self.forward_enabled() && !self.ssh_socks_bind.is_loopback() {
+            out.push(format!(
+                "SECURITY NOTICE: --ssh-socks-bind is the non-loopback address {}; the SOCKS5 \
+                 listener of `ssh -D` there has NO authentication, and its connections bypass the \
+                 filters and logs of rusty-conduit-ssh, so anyone who can reach this address can \
+                 use the SSH tunnel",
+                self.ssh_socks_bind
             ));
         }
         if self.passphrase_from_cli {
@@ -1875,6 +1919,56 @@ socks_block_web = true
             cfg.resolve_passphrase().unwrap().as_deref(),
             Some("with space ")
         );
+        fs::remove_file(path).ok();
+    }
+
+    /// Paths that are never read: a directory and, on Unix, an endless device.
+    fn irregular_files() -> Vec<PathBuf> {
+        let mut paths = vec![std::env::temp_dir()];
+        if cfg!(unix) {
+            paths.push("/dev/zero".into());
+        }
+        paths
+    }
+
+    #[test]
+    fn config_file_must_be_regular_and_within_the_size_limit() {
+        let _env = EnvGuard::new(&[]);
+        let load = |path: &Path| load(&["--config", path.to_str().unwrap()]);
+        for path in irregular_files() {
+            let err = load(&path).unwrap_err();
+            assert!(matches!(err, ConfigError::ReadFile { .. }), "{err}");
+            assert!(err.to_string().ends_with(": not a regular file"), "{err}");
+        }
+        let path = temp_file(&"#".repeat(MAX_CONFIG_FILE));
+        load(&path).unwrap();
+        fs::write(&path, "#".repeat(MAX_CONFIG_FILE + 1)).unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::ReadFile { .. }), "{err}");
+        assert!(err.to_string().ends_with(": larger than 4096 KiB"), "{err}");
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn passphrase_file_must_be_regular_and_within_the_size_limit() {
+        let resolve = |path: &Path| {
+            Config {
+                mitm_ca_passphrase_file: Some(path.to_path_buf()),
+                ..Config::default()
+            }
+            .resolve_passphrase()
+        };
+        for path in irregular_files() {
+            let err = resolve(&path).unwrap_err();
+            assert!(matches!(err, ConfigError::ReadPassphraseFile { .. }));
+            assert!(err.to_string().ends_with(": not a regular file"), "{err}");
+        }
+        let path = temp_file(&"x".repeat(MAX_PASSPHRASE_FILE));
+        assert_eq!(resolve(&path).unwrap().unwrap().len(), MAX_PASSPHRASE_FILE);
+        fs::write(&path, "x".repeat(MAX_PASSPHRASE_FILE + 1)).unwrap();
+        let err = resolve(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::ReadPassphraseFile { .. }));
+        assert!(err.to_string().ends_with(": larger than 64 KiB"), "{err}");
         fs::remove_file(path).ok();
     }
 
@@ -2722,6 +2816,28 @@ extra_args = ["-o", "Compression=yes"]
             let cfg = load(&["--reverse-bind", bind, "--reverse-http-port", "8888"]).unwrap();
             assert!(cfg.notices().is_empty(), "{bind}");
         }
+    }
+
+    #[test]
+    fn ssh_socks_notice_only_for_non_loopback_bind_with_forward_proxy() {
+        let _env = EnvGuard::new(&[]);
+        for bind in ["0.0.0.0", "192.168.1.10", "::"] {
+            let notices = load(&["--ssh-socks-bind", bind]).unwrap().notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].starts_with("SECURITY NOTICE: "), "{notices:?}");
+            for part in ["--ssh-socks-bind", bind, "NO authentication", "bypass"] {
+                assert!(notices[0].contains(part), "{part}: {notices:?}");
+            }
+        }
+        for bind in ["127.0.0.1", "::1"] {
+            let cfg = load(&["--ssh-socks-bind", bind]).unwrap();
+            assert!(cfg.notices().is_empty(), "{bind}");
+        }
+        let reverse_only = ["--http-port", "0", "--socks-port", "0"];
+        let reverse_only = [&reverse_only[..], &["--reverse-http-port", "8888"]].concat();
+        let cfg = load(&[&reverse_only[..], &["--ssh-socks-bind", "0.0.0.0"]].concat()).unwrap();
+        assert!(!cfg.forward_enabled());
+        assert!(cfg.notices().is_empty());
     }
 
     #[test]
