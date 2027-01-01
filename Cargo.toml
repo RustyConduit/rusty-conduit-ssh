@@ -34,6 +34,11 @@ humantime = "2"
 # Errors
 thiserror = "2"
 
+# SSH password login: wipes passwords from memory, and marks the helper's messages so that an
+# SSH server cannot fake them (`src/askpass.rs`).
+zeroize = "1"
+getrandom = "0.4"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

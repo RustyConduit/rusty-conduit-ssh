@@ -6,7 +6,7 @@
 - Done when: All 4 phases pass their checks, `DOX.md` matches the updated behavior, and the full CI verification suite (`cargo fmt --check`, `clippy`, `test`, `rustdoc`, and `check-pure-rust-crypto.py`) exits 0.
 - Goal status: executing
 - Goal status meaning: drafting | approved | executing | blocked-on-human | in-review | awaiting-acceptance | completed | abandoned
-- Last completed phase: phase-0001
+- Last completed phase: phase-0002
 
 ## Execution
 - Execution mode: delegated
@@ -25,15 +25,15 @@
 
 ## Phases
 - [done] phase-0001 — Fix macOS parent_death watchdog PID 1 hazard, PID-reuse race, and EINTR handling (F-19)
-- [ongoing] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
+- [done] phase-0002 — Harden askpass prompt matching, LoginWatch stderr nonce/bounds, and secret zeroization (F-20, F-28, F-30)
 - [todo] phase-0003 — Harden ssh -D non-loopback notice, readiness settle, and bounded config/passphrase reads (F-18, F-28, F-30)
 - [todo] phase-0004 — Update DOX contracts and run full verification
 
 ## Handoff
-- Current position: phase-0002 executing
-- Next role: executor
-- Next action: finish phase-0002
-- Last verified evidence: planner verified phase-0001 diff (9422cf6) and re-ran verify suite (parent_death + 28 ssh:: + 5 new parent_death:: tests passed)
+- Current position: phase-0002 done
+- Next role: planner
+- Next action: review phase-0002 and continue
+- Last verified evidence: phase-0002 `## Verify` passed (39 askpass::/ssh:: tests, 8 ssh_password_file tests, PURE_RUST_CRYPTO_OK); full `cargo test --locked` passed
 - Blockers: none
 
 ## Review
@@ -48,3 +48,4 @@
 - began execution; delegated phase-0001 to herdr-subagent claude (opus, effort=high)
 - phase-0001 done: macOS watchdog and `request_terminate` PID guards, `EINTR` retry, 5 new unit tests
 - planner accepted phase-0001 and delegated phase-0002 to herdr-subagent claude (opus, effort=high)
+- phase-0002 done: per-attempt askpass nonce, 64 KiB caps on stderr lines and password files, stricter prompt matching, zeroized passwords
