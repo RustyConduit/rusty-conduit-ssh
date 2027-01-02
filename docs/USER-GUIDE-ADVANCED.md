@@ -123,7 +123,7 @@ See [Reverse proxy](#7-reverse-proxy-ssh--r) for behavior and security guidance.
 
 | CLI flag | Env (after prefix) | TOML key | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--log-level <LEVEL>` | `LOG_LEVEL` | `logging.level` | `INFO` | `QUIET`, `FATAL`, `ERROR`, `INFO`, `DEBUG`, `VERBOSE` (case-insensitive) |
+| `--log-level <LEVEL>` | `LOG_LEVEL` | `logging.level` | `INFO` | `QUIET`, `FATAL`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `VERBOSE` (case-insensitive) |
 | `--log-format <FMT>` | `LOG_FORMAT` | `logging.format` | `text` | Access/SOCKS log format: `text` (logfmt) or `json` (NDJSON) |
 | `--http-access-log <PATH>` | `HTTP_ACCESS_LOG` | `logging.http_access_log` | none | HTTP/HTTPS access log file (append) |
 | `--socks-log <PATH>` | `SOCKS_LOG` | `logging.socks_log` | none | SOCKS connection log file (append) |
@@ -166,7 +166,7 @@ The reverse proxy also always refuses requests to the proxy's own listeners (`40
 
 ### Protecting secrets
 
-Prefer files that only their owner can read (`chmod 600`). At startup and in `validate`, a `WARN:` line reports:
+Prefer files that only their owner can read (`chmod 600`). At startup and in `validate`, a `WARN` line reports:
 
 - a password or passphrase in clear text on the command line or in the TOML file (`auth.password`, `mitm.ca_passphrase`);
 - on Linux and macOS, a secret file that other users can access: the inbound, SSH, and jump host password files, the SSH identity file, the MITM CA key, bundle, and passphrase file, and the `--config` file if it holds a secret itself.
@@ -558,7 +558,7 @@ The CA is checked at startup, before SSH authentication. An unparsable or expire
 - Upstream certificates are verified against the platform trust store; an invalid origin certificate fails the request (`status=502`). The startup `config:` line shows the mode as `mitm_upstream_tls=strict|insecure_hosts(N)|insecure_all`. The same mode applies to the forward and the reverse proxy:
   - `--mitm-insecure-host <RULE>` accepts invalid or self-signed certificates only for matching targets (exact domain, `*.domain`, IP, or CIDR); every other target is still verified.
   - `--mitm-insecure` accepts any upstream certificate for every target (blind trust). Use it only on isolated test networks: anyone on the path to the origin can impersonate it.
-  - While MITM is enabled, either option logs a `WARN:` line at startup (at `ERROR`, so it shows at `--log-level ERROR` too), and `validate` prints it too: blind trust says certificates are not verified for any destination; the host list names the count and the rules.
+  - While MITM is enabled, either option logs a `WARN` line at startup (hidden at `--log-level ERROR`), and `validate` prints it too: blind trust says certificates are not verified for any destination; the host list names the count and the rules.
 - `--mitm-bypass-host <RULE>` excludes matching `CONNECT` targets (exact domain, `*.domain`, IP, or CIDR) from interception: they get an opaque tunnel, no leaf certificate is minted, and clients need not trust the CA for them. Bypass applies to the forward and the reverse proxy. The startup `config:` line shows the rule count as `mitm_bypass_hosts=N`.
 - Leaf certificates are cached in memory only, bounded by `--mitm-cert-ttl` and `--mitm-cert-cache-max-entries`.
 - SOCKS traffic is not intercepted. To stop web traffic bypassing inspection over SOCKS, add `--socks-block-web`. Blocked sessions are closed and logged with `status=blocked_web_in_mitm`, while non-web protocols such as SSH or Postgres pass through.
@@ -709,8 +709,8 @@ The template is a UTF-8 file read once at startup. These placeholders are replac
 - Keep `--reverse-bind` on loopback. The reverse proxy gives its clients access to whatever your machine can reach, including its loopback services; `--reverse-block-private` prevents that.
 - On SSH targets where you run the reverse proxy, set `GatewayPorts clientspecified` in `sshd_config`. With `GatewayPorts yes`, sshd binds remote forwards to all interfaces even when you request `127.0.0.1`.
 - Prefer the built-in SSH client on machines with several users. OpenSSH opens an `ssh -D` port that is never authenticated, skips the filters, and reaches everything the SSH target can reach. Keep `--ssh-socks-bind` on loopback.
-- Keep `StrictHostKeyChecking` on with OpenSSH; a `WARN:` line reports it when it is off.
+- Keep `StrictHostKeyChecking` on with OpenSSH; a `WARN` line reports it when it is off.
 - Check a configuration from someone else with `validate`, without `--check-ssh`, which runs the programs it names.
-- Keep secret files at mode `600`; `WARN:` lines name those that are not ([Protecting secrets](#protecting-secrets)).
+- Keep secret files at mode `600`; `WARN` lines name those that are not ([Protecting secrets](#protecting-secrets)).
 - Prefer `RUSTY_CONDUIT_SSH_MITM_CA_PASSPHRASE` or `--mitm-ca-passphrase-file` over `--mitm-ca-passphrase`, which is visible in process listings and shell history.
 - Keep `--max-connections` and `--reverse-max-connections` bounded on shared hosts.

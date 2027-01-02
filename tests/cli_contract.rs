@@ -39,7 +39,7 @@ const SHARED_FLAGS: &[(&str, Option<&str>, &str)] = &[
     ("mitm-insecure", Some("BOOL"), "UNSAFE blind trust: skip upstream TLS certificate verification for ALL MITM targets (`=false` overrides a config file that turns it on)"),
     ("socks-block-web", None, "Reject HTTP/HTTPS traffic over SOCKS4/4a/5 (works with or without MITM)"),
     ("error-page", Some("PATH"), "HTML template file for proxy-generated HTTP error pages (placeholders: {{status}}, {{reason}}, {{message}}, {{target}}) [default: built-in page]"),
-    ("log-level", Some("LEVEL"), "Log level: QUIET, FATAL, ERROR, INFO, DEBUG, VERBOSE (case-insensitive) [default: INFO]"),
+    ("log-level", Some("LEVEL"), "Log level: QUIET, FATAL, ERROR, WARN, INFO, DEBUG, VERBOSE (case-insensitive) [default: INFO]"),
     ("log-format", Some("FMT"), "Access/SOCKS log format: text (logfmt) or json (NDJSON) [default: text]"),
     ("http-access-log", Some("PATH"), "Optional file path for HTTP/HTTPS access logs"),
     ("socks-log", Some("PATH"), "Optional file path for SOCKS4/4a/5 connection logs"),

@@ -74,7 +74,7 @@ rusty-conduit-ssh deploy@bastion.example.com --reverse-http-port 8888 --reverse-
 ## Security at a glance
 
 - **Inbound authentication is off by default.** Keep the default `127.0.0.1` bind, or set `--auth-user` with a password file and firewall any non-loopback listener.
-- **Host keys are checked.** The built-in client refuses a server that is not in `known_hosts`, or whose key has changed. With OpenSSH, your SSH config decides, and a `WARN:` line reports `StrictHostKeyChecking no`.
+- **Host keys are checked.** The built-in client refuses a server that is not in `known_hosts`, or whose key has changed. With OpenSSH, your SSH config decides, and a `WARN` line reports `StrictHostKeyChecking no`.
 - **Reverse proxy (`ssh -R`) exposes your network** to anyone who can reach its remote port. Keep `--reverse-bind 127.0.0.1`, set `GatewayPorts clientspecified` on the SSH server, and pair it with `--reverse-block-private`.
 - **MITM decrypts traffic.** Off by default; use only on authorized traffic and protect your CA key.
 
