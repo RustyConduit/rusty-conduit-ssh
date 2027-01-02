@@ -3841,7 +3841,7 @@ block = ["127.0.0.0/8", "::1"]
         assert_eq!(cfg.mitm_insecure_hosts, vec!["cli.example"]);
         let _ = fs::remove_file(&path);
 
-        // Blind trust is CLI OR file.
+        // The command line wins over the file, both ways.
         let path = temp_file("[mitm]\ninsecure = false\n");
         let p = path.to_str().unwrap();
         assert!(!load(&["--config", p]).unwrap().mitm_insecure);
@@ -3850,6 +3850,11 @@ block = ["127.0.0.0/8", "::1"]
                 .unwrap()
                 .mitm_insecure
         );
+        let _ = fs::remove_file(&path);
+        let path = temp_file("[mitm]\ninsecure = true\n");
+        let p = path.to_str().unwrap();
+        let off = load(&["--config", p, "--mitm-insecure=false"]).unwrap();
+        assert!(!off.mitm_insecure);
         let _ = fs::remove_file(&path);
 
         let file = FileConfig::from_toml_str("[mitm]\n", Path::new("x.toml")).unwrap();

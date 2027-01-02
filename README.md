@@ -46,6 +46,8 @@ curl -x http://127.0.0.1:3128 http://grafana.homelab.internal/
 curl --socks5-hostname 127.0.0.1:1080 http://grafana.homelab.internal/
 ```
 
+Check that a download was built by this repository's release workflow with `gh attestation verify <file> --repo RustyConduit/rusty-conduit-ssh` (from v2.9.0 on).
+
 With Docker (multi-arch `amd64` / `arm64`; see the [Docker Guide](docs/DOCKER-GUIDE.md) for preparing `ssh/`):
 
 ```sh

@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-trixie AS builder
+# Base images are pinned by digest (multi-arch index); Dependabot proposes updates.
+FROM rust:1-trixie@sha256:6b610a3d7898d4531aee71ec90b7ac072f128c323e5719af8ff8a97fd1fbe663 AS builder
 WORKDIR /src
 
 # Cache dependency compilation separately from source changes. The cache mount keeps compiled
@@ -20,7 +21,7 @@ COPY src ./src
 RUN touch src/lib.rs src/main.rs \
     && cargo build --release --locked
 
-FROM ubuntu:26.04 AS base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \

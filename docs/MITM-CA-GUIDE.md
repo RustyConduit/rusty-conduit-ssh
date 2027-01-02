@@ -164,7 +164,8 @@ On success the startup log shows:
 ```
 
 Startup stops with `FATAL` (exit code `1`) if the CA cannot be read, the passphrase is wrong,
-the certificate is expired or not yet valid, or the key does not match the certificate.
+the certificate is expired or not yet valid, the key does not match the certificate, or
+the certificate is not a CA (`CA:TRUE`, and `keyCertSign` if it sets a key usage).
 
 Rules for the CA options:
 
