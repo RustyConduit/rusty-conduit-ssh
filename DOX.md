@@ -247,7 +247,7 @@ Run before any commit (mirrors `.github/workflows/ci.yml`; `release.yml` re-runs
 - `python3 scripts/check-pure-rust-crypto.py`
 - `docker build .` when `Dockerfile` or the build layout changes.
 
-CI and release are shared: `.github/workflows/ci.yml` and `.github/workflows/release.yml` only call `cli-ci.yml` and `cli-release.yml` in `rusty-conduit-engine` at one pinned full commit SHA, which must be the same in all three CLIs (`rusty-conduit`, `rusty-conduit-ssh`, `rusty-conduit-switch`; the workspace's `scripts/check-workspace.py` checks this). Change the pipeline in the engine, push it, then bump the pin in all three CLIs together. `release.yml` must grant `id-token: write` and `attestations: write`, which sign the build provenance. The `Dockerfile` pins its base images by digest, and `.github/dependabot.yml` proposes updates.
+CI and release are shared: `.github/workflows/ci.yml` and `.github/workflows/release.yml` only call `cli-ci.yml` and `cli-release.yml` in `rusty-conduit-engine` at one pinned full commit SHA, which must be the same in all three CLIs (`rusty-conduit`, `rusty-conduit-ssh`, `rusty-conduit-switch`; the workspace's `scripts/check-workspace.py` checks this). Change the pipeline in the engine, push it, then bump the pin in all three CLIs together. `release.yml` must grant `id-token: write` and `attestations: write`, which sign the build provenance. The signer is the engine repository, so `gh attestation verify` needs `--signer-repo RustyConduit/rusty-conduit-engine`. The `Dockerfile` pins its base images by digest, and `.github/dependabot.yml` proposes updates.
 
 ## User Preferences
 
