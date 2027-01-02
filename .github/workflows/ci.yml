@@ -18,4 +18,4 @@ jobs:
   ci:
     # Shared with rusty-conduit, rusty-conduit-ssh, and rusty-conduit-switch: keep the same
     # rusty-conduit-engine commit pinned in all three, here and in release.yml.
-    uses: RustyConduit/rusty-conduit-engine/.github/workflows/cli-ci.yml@2ab00203efd60e0c6a53a73d686d353c9e905756
+    uses: RustyConduit/rusty-conduit-engine/.github/workflows/cli-ci.yml@62ba5599dded8cd26cb87152442a396d8aab8a20

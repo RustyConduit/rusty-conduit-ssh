@@ -1336,10 +1336,7 @@ mod tests {
     }
 
     fn reverse(remote: &str, local: &str) -> ReverseForward {
-        ReverseForward {
-            remote: remote.parse().unwrap(),
-            local: local.parse().unwrap(),
-        }
+        ReverseForward::new(remote.parse().unwrap(), local.parse().unwrap())
     }
 
     fn reverse_specs(args: &[String]) -> Vec<&str> {
@@ -1633,10 +1630,7 @@ mod tests {
             let mock = MockSsh::with_script("sleep 0.3; exit 255");
             let (port, server) = foreign_socks_server().await;
             let mut cfg = config(&mock, port);
-            cfg.reverse_forwards = vec![ReverseForward {
-                remote: addr(18080),
-                local: addr(8080),
-            }];
+            cfg.reverse_forwards = vec![ReverseForward::new(addr(18080), addr(8080))];
             let (handle, _rx) = SshSupervisor::spawn(cfg, logger(), CancellationToken::new());
 
             let window = Duration::from_millis(1500);

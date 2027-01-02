@@ -229,13 +229,7 @@ mod tests {
         use crate::routing::{Inbound, RouteResolver};
 
         let decision = state
-            .resolve(&RouteRequest {
-                inbound: Inbound::Http,
-                host,
-                port,
-                scheme: None,
-                url: None,
-            })
+            .resolve(&RouteRequest::new(Inbound::Http, host, port))
             .map_err(crate::filter::access_denied_error)?;
         let chain = state.registry.chain_for(&decision.targets).unwrap();
         chain

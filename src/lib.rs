@@ -1,6 +1,6 @@
 //! rusty-conduit-ssh: HTTP/HTTPS and SOCKS4/4a/5 proxy server routed through an SSH tunnel.
 //!
-//! The protocol front end (listeners, mux, HTTP/HTTPS, SOCKS4/4a/5, MITM, filter, logging)
+//! The protocol front end (listeners, multiplexing, HTTP/HTTPS, SOCKS4/4a/5, MITM, filter, logging)
 //! is `rusty-conduit-engine`, re-exported here under the historical module paths. This
 //! crate keeps the CLI/TOML layer ([`config`]), the two SSH clients (the built-in
 //! [`russh_tunnel`], and the supervisor of the system `ssh` in [`ssh`]), their tunnel dialers
@@ -27,7 +27,7 @@ mod test_support;
 pub use rusty_conduit_engine::cli_support::shutdown_signal;
 pub use rusty_conduit_engine::cli_support::{fdlimit, preflight};
 pub use rusty_conduit_engine::{
-    filter, http, logging, mitm, mux, router, routing, server, socks, upstream,
+    filter, http, logging, mitm, router, routing, server, socks, upstream,
 };
 pub use server::EngineHandlers;
 
@@ -53,8 +53,8 @@ use mitm::{MitmOptions, MitmState};
 use net::{Socks5UpstreamDialer, UpstreamDialer, DEFAULT_CONNECT_TIMEOUT};
 use reverse::{ReverseInputs, ReverseProxy};
 use routing::{
-    OneOrMany, ProfileConfig, ProfileType, RoutingConfig, RoutingInput, RoutingSetupError,
-    RoutingState, SharedRouting,
+    ProfileConfig, ProfileType, RoutingConfig, RoutingInput, RoutingSetupError, RoutingState,
+    SharedRouting,
 };
 use russh_tunnel::{RusshDialer, RusshHandle, RusshSupervisor, RusshTunnelConfig};
 use server::{ProtocolHandlers, Server};
@@ -144,10 +144,7 @@ pub fn forward_routing(
     )]);
     let mut input = RoutingInput::default();
     input.profiles = profiles;
-    input.routing = RoutingConfig {
-        default: OneOrMany::One(TUNNEL_PROFILE.to_string()),
-        ..RoutingConfig::default()
-    };
+    input.routing = RoutingConfig::all_to(TUNNEL_PROFILE);
     input.filter = cfg.forward_filter_with(block_lists);
     input.blocklists = block_lists.map(|files| blocklist_policy(files, &cfg.allow));
     input.mitm_enabled = cfg.mitm_enabled();
@@ -183,12 +180,20 @@ pub fn log_startup(cfg: &Config, logger: &Logger) {
     for notice in cfg.notices() {
         logger.info(notice);
     }
-    // Unverified TLS must show even at `--log-level ERROR`.
     for warning in tls_warnings(cfg) {
-        logger.error(warning);
+        log_line(logger, &warning);
     }
     for warning in secret_warnings(cfg, true) {
-        logger.info(warning);
+        log_line(logger, &warning);
+    }
+}
+
+/// Log a line that `validate` prints: at `WARN`, without the prefix, when it starts with `WARN:`,
+/// otherwise at `INFO`.
+fn log_line(logger: &Logger, line: &str) {
+    match line.strip_prefix("WARN: ") {
+        Some(warning) => logger.warn(warning),
+        None => logger.info(line),
     }
 }
 
@@ -455,14 +460,14 @@ fn prepare(cfg: &Config, logger: &Logger) -> Result<Prepared, String> {
     let tunnel = if cfg.uses_russh() {
         let tunnel = RusshTunnelConfig::from_config(cfg)?;
         for line in russh_tunnel::check_setup(&tunnel, cfg.ssh_backend)? {
-            logger.info(line);
+            log_line(logger, &line);
         }
         TunnelConfig::Russh(tunnel)
     } else {
         let mut tunnel = SshTunnelConfig::from_config(cfg).map_err(|e| e.to_string())?;
         let setup = ssh::check_ssh_setup(&tunnel)?;
         for line in setup.warnings {
-            logger.info(line);
+            log_line(logger, &line);
         }
         tunnel.askpass = setup.askpass;
         TunnelConfig::Openssh(Box::new(tunnel))
@@ -646,7 +651,7 @@ pub(crate) fn build_engines_with(
     }
     if cfg.socks_block_web {
         logger.info("SOCKS web blocking enabled: HTTP/HTTPS over SOCKS is rejected");
-        socks = socks.with_guard(Arc::new(socks::web_guard::WebGuard));
+        socks = socks.with_guard(Arc::new(socks::WebGuard));
     }
     (http, socks)
 }
@@ -844,26 +849,25 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
-    /// Unverified TLS is reported at every level that reports errors; exposed secrets are not.
+    /// Warnings have a level of their own, above `INFO` and below `ERROR`.
     #[test]
-    fn tls_warnings_show_at_log_level_error() {
+    fn tls_warnings_show_at_log_level_warn() {
         let cfg = Config {
             mitm_ca_p12: Some("/ca.p12".into()),
             mitm_insecure: true,
             ..Config::default()
         };
-        let out = SharedOut::default();
-        log_startup(
-            &cfg,
-            &Logger::with_writer(LogLevel::Error, Box::new(out.clone())),
-        );
-        let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let log_at = |level| {
+            let out = SharedOut::default();
+            log_startup(&cfg, &Logger::with_writer(level, Box::new(out.clone())));
+            let bytes = out.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(log_at(LogLevel::Error), "");
+        let text = log_at(LogLevel::Warn);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("ERROR   WARN: MITM blind-trust"),
-            "{lines:?}"
-        );
+        assert!(lines[0].contains(" WARN    MITM blind-trust"), "{lines:?}");
     }
 
     #[test]
@@ -877,7 +881,10 @@ mod tests {
             ..Config::default()
         };
         let options = resolved_mitm_options(&cfg).unwrap();
-        assert_eq!(options.passphrase.as_deref(), Some("hunter2"));
+        assert_eq!(
+            options.passphrase.as_ref().map(|p| p.expose()),
+            Some("hunter2")
+        );
         assert_eq!(options.passphrase_file, None);
 
         std::fs::remove_file(&path).unwrap();
@@ -1042,7 +1049,7 @@ mod tests {
     /// MITM wiring through `build_engines` + the real server on a multiplexed port.
     #[tokio::test]
     async fn mitm_active_through_server_wiring() {
-        use crate::http::mitm_tunnel::client_config_with_roots;
+        use crate::http::client_config_with_roots;
         use crate::test_support::{self as mt, test_ca};
         use http_body_util::BodyExt;
 
@@ -1127,7 +1134,7 @@ mod tests {
 
     #[tokio::test]
     async fn socks_web_guard_installed_only_with_mitm_and_flag() {
-        use crate::http::mitm_tunnel::client_config_with_roots;
+        use crate::http::client_config_with_roots;
         use crate::test_support::test_ca;
 
         let dir = std::env::temp_dir().join(format!("rc-lib-guard-{}", std::process::id()));

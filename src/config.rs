@@ -40,6 +40,7 @@ use rusty_conduit_engine::cli_support::file::{
 use rusty_conduit_engine::cli_support::secrets::{
     check_secret_file_permissions, inline_secret_warning,
 };
+use rusty_conduit_engine::secret::Secret;
 
 /// The largest `--config` file that is read.
 const MAX_CONFIG_FILE: usize = 4 * 1024 * 1024;
@@ -903,7 +904,7 @@ pub struct Config {
     pub mitm_ca_cert: Option<PathBuf>,
     pub mitm_ca_key: Option<PathBuf>,
     pub mitm_ca_p12: Option<PathBuf>,
-    pub mitm_ca_passphrase: Option<String>,
+    pub mitm_ca_passphrase: Option<Secret>,
     pub mitm_ca_passphrase_file: Option<PathBuf>,
     pub mitm_cert_ttl: Duration,
     /// Maximum cached MITM leaf certificates (`0` = unlimited).
@@ -962,6 +963,7 @@ pub struct Config {
     pub ssh_extra_args: Vec<String>,
 }
 
+// Written by hand because `ssh_extra_args` can hold secrets.
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
@@ -986,10 +988,7 @@ impl fmt::Debug for Config {
             .field("mitm_ca_cert", &self.mitm_ca_cert)
             .field("mitm_ca_key", &self.mitm_ca_key)
             .field("mitm_ca_p12", &self.mitm_ca_p12)
-            .field(
-                "mitm_ca_passphrase",
-                &self.mitm_ca_passphrase.as_ref().map(|_| "<redacted>"),
-            )
+            .field("mitm_ca_passphrase", &self.mitm_ca_passphrase)
             .field("mitm_ca_passphrase_file", &self.mitm_ca_passphrase_file)
             .field("mitm_cert_ttl", &self.mitm_cert_ttl)
             .field(
@@ -1642,7 +1641,7 @@ impl Config {
 
     /// Resolve the CA passphrase from the inline value or the passphrase file
     /// (trailing `\n` / `\r\n` trimmed), which must be a regular file of at most 64 KiB.
-    pub fn resolve_passphrase(&self) -> Result<Option<String>, ConfigError> {
+    pub fn resolve_passphrase(&self) -> Result<Option<Secret>, ConfigError> {
         if let Some(p) = &self.mitm_ca_passphrase {
             return Ok(Some(p.clone()));
         }
@@ -1658,7 +1657,7 @@ impl Config {
                     .strip_suffix("\r\n")
                     .or_else(|| text.strip_suffix('\n'))
                     .unwrap_or(&text);
-                Ok(Some(trimmed.to_string()))
+                Ok(Some(trimmed.into()))
             }
             None => Ok(None),
         }
@@ -1915,11 +1914,11 @@ impl Config {
 
     /// The configured TCP keepalive parameters, or `None` when keepalive is disabled.
     pub fn tcp_keepalive_settings(&self) -> Option<KeepaliveSettings> {
-        (!self.tcp_keepalive.is_zero()).then_some(KeepaliveSettings {
-            idle: self.tcp_keepalive,
-            interval: self.tcp_keepalive_interval,
-            retries: self.tcp_keepalive_retries,
-        })
+        (!self.tcp_keepalive.is_zero()).then_some(KeepaliveSettings::new(
+            self.tcp_keepalive,
+            self.tcp_keepalive_interval,
+            self.tcp_keepalive_retries,
+        ))
     }
 
     /// One-line configuration summary for the startup banner (never includes secrets).
@@ -1946,6 +1945,7 @@ impl Config {
         let mitm = match self.ca_source() {
             Some(CaSource::Pem { .. }) => "on(pem)",
             Some(CaSource::Pkcs12 { .. }) => "on(pkcs12)",
+            Some(_) => "on",
             None => "off",
         };
         let keepalive = match self.tcp_keepalive_settings() {
@@ -2380,7 +2380,10 @@ socks_block_web = true
         let _env = EnvGuard::new(&[]);
         let cfg = Config::merge(cli(&["--mitm-ca-passphrase", "s3cret"]), None).unwrap();
         assert!(cfg.passphrase_from_cli);
-        assert_eq!(cfg.mitm_ca_passphrase.as_deref(), Some("s3cret"));
+        assert_eq!(
+            cfg.mitm_ca_passphrase.as_ref().map(Secret::expose),
+            Some("s3cret")
+        );
         assert!(cfg
             .notices()
             .iter()
@@ -2391,7 +2394,10 @@ socks_block_web = true
         let _env = EnvGuard::new(&[("RUSTY_CONDUIT_SSH_MITM_CA_PASSPHRASE", "s3cret")]);
         let cfg = Config::merge(cli(&[]), None).unwrap();
         assert!(!cfg.passphrase_from_cli);
-        assert_eq!(cfg.mitm_ca_passphrase.as_deref(), Some("s3cret"));
+        assert_eq!(
+            cfg.mitm_ca_passphrase.as_ref().map(Secret::expose),
+            Some("s3cret")
+        );
         assert!(cfg.notices().is_empty());
     }
 
@@ -2403,17 +2409,26 @@ socks_block_web = true
             ..Config::default()
         };
         assert_eq!(
-            cfg.resolve_passphrase().unwrap().as_deref(),
+            cfg.resolve_passphrase()
+                .unwrap()
+                .as_ref()
+                .map(Secret::expose),
             Some("hunter2")
         );
         fs::write(&path, "hunter2\r\n").unwrap();
         assert_eq!(
-            cfg.resolve_passphrase().unwrap().as_deref(),
+            cfg.resolve_passphrase()
+                .unwrap()
+                .as_ref()
+                .map(Secret::expose),
             Some("hunter2")
         );
         fs::write(&path, "with space ").unwrap();
         assert_eq!(
-            cfg.resolve_passphrase().unwrap().as_deref(),
+            cfg.resolve_passphrase()
+                .unwrap()
+                .as_ref()
+                .map(Secret::expose),
             Some("with space ")
         );
         fs::remove_file(path).ok();
@@ -2461,7 +2476,10 @@ socks_block_web = true
             assert!(err.to_string().ends_with(": not a regular file"), "{err}");
         }
         let path = temp_file(&"x".repeat(MAX_PASSPHRASE_FILE));
-        assert_eq!(resolve(&path).unwrap().unwrap().len(), MAX_PASSPHRASE_FILE);
+        assert_eq!(
+            resolve(&path).unwrap().unwrap().expose().len(),
+            MAX_PASSPHRASE_FILE
+        );
         fs::write(&path, "x".repeat(MAX_PASSPHRASE_FILE + 1)).unwrap();
         let err = resolve(&path).unwrap_err();
         assert!(matches!(err, ConfigError::ReadPassphraseFile { .. }));
@@ -3717,11 +3735,11 @@ block = ["127.0.0.0/8", "::1"]
         let cfg = load(&["--config", p]).unwrap();
         assert_eq!(
             cfg.tcp_keepalive_settings(),
-            Some(KeepaliveSettings {
-                idle: Duration::from_secs(120),
-                interval: Duration::from_secs(20),
-                retries: 3,
-            })
+            Some(KeepaliveSettings::new(
+                Duration::from_secs(120),
+                Duration::from_secs(20),
+                3
+            ))
         );
         drop(_env);
 

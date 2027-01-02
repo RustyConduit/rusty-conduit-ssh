@@ -179,7 +179,7 @@ store, so interception never hides an invalid origin certificate from you. For l
 self-signed origins, `--mitm-insecure-host <RULE>` (TOML `[mitm] insecure_hosts`) skips that
 check only for matching hosts, `*.domain` wildcards, IPs, or CIDRs, and `--mitm-insecure`
 (TOML `[mitm] insecure = true`) skips it for every destination. Blind trust is **unsafe**:
-anyone on the path to the origin can impersonate it. Both log a `WARN:` line at startup.
+anyone on the path to the origin can impersonate it. Both log a `WARN` line at startup.
 
 To leave some destinations uninspected — certificate-pinned apps, banking, or anything you
 must not decrypt — list them with `--mitm-bypass-host <RULE>` (TOML `[mitm] bypass_hosts`),

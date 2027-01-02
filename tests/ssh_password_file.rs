@@ -407,7 +407,8 @@ async fn startup_warns_when_host_keys_are_not_checked() {
     );
     let out = mock.run(&["--no-reconnect"]).await;
     let log = stderr(&out);
-    let warning = "WARN: the SSH configuration sets StrictHostKeyChecking to no for the SSH target";
+    let warning =
+        " WARN    the SSH configuration sets StrictHostKeyChecking to no for the SSH target";
     assert!(log.contains(warning), "{log}");
 }
 
